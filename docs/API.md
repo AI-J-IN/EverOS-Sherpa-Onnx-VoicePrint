@@ -140,7 +140,9 @@ curl -X POST http://127.0.0.1:8766/api/utterance -F audio=@mix.wav
 `write_memory=true` 即把 `memory_eligible` 的轨按人写入 EverOS；
 `session_strategy=per_user`（默认，每人一个 `sherpa-<speaker_id>` session，
 记忆按人隔离）或 `shared`（同一 session，参与者互相可见；可传
-`session_id` 指定）。未设 key 时 `enabled=false`、不写入；未传
+`session_id` 指定）。未设 key 时 eligible 轨仍入本地队列缓存
+（`enabled=true`、`everos_configured=false`），Ask 可立刻靠本地
+原文答，长期记忆待配置 EverOS 后由后台消化；未传
 `write_memory` 时行为与响应不变。`EVEROS_BASE_URL` 可指向自托管 EverOS。
 
 **异步写入队列（默认）**：自托管 EverOS 抽取要多轮串行调用远程
@@ -232,8 +234,9 @@ top 低于 `ASK_MIN_EVIDENCE_SCORE` 时直接拒答、不调 LLM，
 deepseek-flash 抽取建议 0.17–0.18（实测命中最低 0.207、无答案
 最高 0.148）；自托管 + glm 抽取分数更低（命中低至 0.129），
 需约 0.10–0.12 量级并扩样复核。
-未设 `EVEROS_API_KEY` 时 `enabled=false`、`answer=null`（录音模式
-仍返回识别结果）。
+未设 `EVEROS_API_KEY` 时先查本地队列缓存，命中照常答
+（`source="local_cache"`）；无相关本地原文才 `enabled=false`、
+`answer=null`（录音模式仍返回识别结果）。
 
 **LLM 综合回复（可选）**：设 `REPLY_BASE_URL` + `REPLY_MODEL`
 （OpenAI 兼容 Chat Completions，如本机 Ollama

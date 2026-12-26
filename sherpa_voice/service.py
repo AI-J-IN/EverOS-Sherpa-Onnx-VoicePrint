@@ -494,13 +494,22 @@ class VoiceService:
         adapter = self._get_everos_adapter()
         shared_session = (fields.get("session_id") or "").strip() or \
             f"sherpa-shared-{uuid.uuid4().hex[:8]}"
-        summary = {"requested": True, "enabled": adapter is not None,
+        # Local queue/cache works without EverOS: eligible text is
+        # enqueued either way so Ask can answer from local originals
+        # immediately; the worker only digests into EverOS once an
+        # adapter is configured (rows stay pending until then).
+        if adapter is None:
+            use_async = True
+        summary = {"requested": True, "enabled": True,
+                   "everos_configured": adapter is not None,
                    "mode": "async" if use_async else "sync",
                    "session_strategy": strategy, "written": 0,
                    "queued": 0, "deduped": 0,
                    "skipped": 0, "errors": []}
         if adapter is None:
-            summary["reason"] = "EVEROS_API_KEY 未设置，记忆写入未启用"
+            summary["reason"] = ("EverOS 未配置：已写入本地队列缓存，"
+                                 "Ask 可立刻答；长期记忆待配置 EverOS "
+                                 "后由后台消化")
         sessions_used = set()
         for seg in shaped_segments:
             for tr in seg["tracks"]:
@@ -509,7 +518,7 @@ class VoiceService:
                 tr["memory_session_id"] = session_id if tr["speaker_id"] else None
                 tr["memory_written"] = False
                 tr["memory_queued"] = False
-                if adapter is None or not tr["memory_eligible"]:
+                if not tr["memory_eligible"]:
                     summary["skipped"] += 1
                     continue
                 if use_async:
@@ -539,7 +548,7 @@ class VoiceService:
                     tr["memory_error"] = str(e)
                     summary["errors"].append(
                         {"speaker_id": tr["speaker_id"], "error": str(e)})
-        if not use_async:
+        if not use_async and adapter is not None:
             for session_id in sorted(sessions_used):
                 try:
                     adapter.flush(session_id)
@@ -679,21 +688,23 @@ class VoiceService:
                               or f"sherpa-shared-{uuid.uuid4().hex[:8]}") \
                     if strategy == "shared" else f"sherpa-{speaker_id}"
                 memory = {"requested": True,
-                          "enabled": adapter is not None,
+                          "enabled": True,
+                          "everos_configured": adapter is not None,
                           "mode": "async" if self.cfg.write_async
-                          else "sync",
+                          or adapter is None else "sync",
                           "session_strategy": strategy,
                           "session_id": session_id,
                           "written": 0, "queued": 0,
                           "skipped": 0, "errors": []}
                 if adapter is None:
-                    memory["reason"] = "EVEROS_API_KEY 未设置，暂存文本未写入"
-                else:
+                    memory["reason"] = ("EverOS 未配置：暂存文本已写入"
+                                        "本地队列缓存，Ask 可立刻答")
+                if True:
                     for utt in utterances:
                         if utt.get("duration_s", 0) < 3.0:
                             memory["skipped"] += 1
                             continue
-                        if self.cfg.write_async:
+                        if self.cfg.write_async or adapter is None:
                             res = self.write_queue.enqueue(
                                 speaker_id, utt["text"], session_id,
                                 speaker_name=name)
@@ -1004,7 +1015,9 @@ class VoiceService:
         adapter = self._get_everos_adapter()
         if adapter is None and not local_evidence:
             return {"enabled": False, "refused": False,
-                    "reason": "EVEROS_API_KEY 未设置，记忆问答未启用",
+                    "reason": ("EverOS 未配置且本地缓存无相关原文："
+                               "先勾选“写入记忆”说一遍，入本地队列后"
+                               "即可立刻问；长期记忆需配置 EverOS"),
                     "speaker_id": speaker_id, "name": name,
                     "question": question, "answer": None, "evidence": [],
                     "recognition": recognition}

@@ -292,8 +292,8 @@
       <input type="file" id="long-file" accept="audio/*" hidden>
     </div>
     <audio id="utt-audio" controls hidden></audio>
-    <label class="switch"><input type="checkbox" id="write-memory">
-      识别后写入 EverOS 长期记忆（需服务端已配置 EVEROS_API_KEY；异步入队，毫秒返回）</label>
+    <label class="switch"><input type="checkbox" id="write-memory" checked>
+      识别后写入记忆：先入本地队列缓存，Ask 立刻能答；配置了 EverOS 后后台再抽取为长期记忆（异步入队，毫秒返回）</label>
     <label>记忆 session 策略</label>
     <select id="session-strategy">
       <option value="per_user">per_user（个人记忆，互不可见）</option>
@@ -810,12 +810,13 @@ async function doUtterance(blob, long) {
     const mem = r.memory || (segments[0] && segments[0].memory);
     let memText = "";
     if (mem) {
-      memText = !mem.enabled
-        ? "；记忆未启用（服务端未配置 EVEROS_API_KEY）"
-        : mem.mode === "async"
-          ? "；已入写入队列 " + (mem.queued || 0) + " 条" +
+      memText = mem.mode === "async"
+          ? "；已入本地队列缓存 " + (mem.queued || 0) + " 条" +
             (mem.deduped ? "（去重 " + mem.deduped + " 条）" : "") +
-            "，跳过 " + (mem.skipped || 0) + " 条，后台抽取中"
+            "，跳过 " + (mem.skipped || 0) + " 条" +
+            (mem.everos_configured === false
+              ? "（EverOS 未配置，Ask 可先靠本地缓存答，长期记忆待配置后消化）"
+              : "，后台抽取中")
           : "；记忆已写入 " + (mem.written || 0) + " 条，跳过 " +
             (mem.skipped || 0) + " 条";
     }
@@ -1034,7 +1035,7 @@ async function loadHealth() {
       pill(h.pending_guests === 0,
            h.pending_guests ? "待认领访客 " + h.pending_guests : "无待认领访客") +
       pill(h.everos_write_configured,
-           h.everos_write_configured ? "EverOS 记忆已配置" : "EverOS 记忆未配置") +
+           h.everos_write_configured ? "EverOS 长期记忆已配置" : "EverOS 未配置（本地缓存可用）") +
       pill(h.reply_llm_configured,
            h.reply_llm_configured ? "LLM 综合回复已配置" : "回复为摘要拼接") +
       pill(h.auth_enabled,

@@ -230,14 +230,40 @@ class Orchestrator:
                 starts.append(len(samples) - win)
         seg_rms = float(np.sqrt(np.mean(
             np.asarray(samples, dtype=np.float64) ** 2))) or 1e-9
+        # 20ms frame RMS for voiced ratio: pause-dominated windows
+        # are not speaker evidence
+        frame = SR // 50
+        n_frames = len(samples) // frame
+        if n_frames:
+            fr = np.asarray(samples[:n_frames * frame],
+                            dtype=np.float64).reshape(n_frames, frame)
+            frame_rms = np.sqrt(np.mean(fr ** 2, axis=1))
+            voiced_thresh = 0.12 * float(np.percentile(frame_rms, 90))
+        else:
+            frame_rms, voiced_thresh = np.zeros(0), 0.0
         out = []
         for st in starts:
             w = samples[st:st + win]
             scores, ranked, _ = self._scores(w)
             rms = float(np.sqrt(np.mean(w.astype(np.float64) ** 2)))
+            f0, f1 = st // frame, min(n_frames, (st + win) // frame)
+            voiced = (float(np.mean(frame_rms[f0:f1] >= voiced_thresh))
+                      if f1 > f0 and voiced_thresh > 0 else 0.0)
+            # median frame spectral flatness: noise-like windows
+            # (flat spectrum) are not speaker evidence
+            flats = []
+            for i in range(0, len(w) - 1024, 1024):
+                spec = np.abs(np.fft.rfft(
+                    w[i:i + 1024].astype(np.float64)
+                    * np.hanning(1024))) + 1e-9
+                flats.append(float(np.exp(np.mean(np.log(spec)))
+                                   / np.mean(spec)))
             out.append({"t": round(st / SR, 2), "top": ranked[0][0],
                         "top_score": ranked[0][1],
-                        "rms_ratio": round(rms / seg_rms, 2)})
+                        "rms_ratio": round(rms / seg_rms, 2),
+                        "voiced_ratio": round(voiced, 2),
+                        "flatness": round(float(np.median(flats)), 3)
+                        if flats else 0.0})
         return out
 
     def _eligible_gate(self, samples, accepted, tracks=None):
@@ -256,11 +282,28 @@ class Orchestrator:
         windows = self._window_tops(samples)
         evidence["windows"] = windows
         loud = [w for w in windows
-                if w["rms_ratio"] >= cfg.eligible_gate_window_rms_ratio_min]
+                if w["rms_ratio"] >= cfg.eligible_gate_window_rms_ratio_min
+                and w.get("voiced_ratio", 1.0)
+                >= cfg.eligible_gate_window_voiced_ratio_min
+                and w.get("flatness", 0.0)
+                <= cfg.eligible_gate_window_flatness_max]
         if loud:
             evidence["min_window_top"] = min(w["top_score"] for w in loud)
         low_windows = [w for w in loud
                        if w["top_score"] < cfg.eligible_gate_min_window_top]
+        # persistence of low windows (see Config): lone transient
+        # low window in a long segment must not block
+        max_run, run, prev_t = 0, 0, None
+        for w in low_windows:
+            run = run + 1 if prev_t is not None and \
+                w["t"] - prev_t <= cfg.eligible_gate_hop_s * 1.5 else 1
+            max_run = max(max_run, run)
+            prev_t = w["t"]
+        low_share = len(low_windows) / len(loud) if loud else 0.0
+        evidence["loud_window_count"] = len(loud)
+        evidence["low_window_count"] = len(low_windows)
+        evidence["low_max_consecutive"] = max_run
+        evidence["low_share"] = round(low_share, 3)
         for w in loud:
             if w["top"] not in accepted and \
                     w["top_score"] >= cfg.eligible_gate_identity_min:
@@ -268,10 +311,18 @@ class Orchestrator:
                     f"{w['t']}s 窗口说话人疑似 {w['top']}"
                     f"（{w['top_score']}），不在已认出说话人内")
         if low_windows and not tracks:
-            for w in low_windows:
-                evidence["reasons"].append(
-                    f"{w['t']}s 窗口声纹最高分 {w['top_score']} 低于 "
-                    f"{cfg.eligible_gate_min_window_top}，疑似未注册说话人")
+            if max_run >= cfg.eligible_gate_low_min_consecutive or \
+                    low_share >= cfg.eligible_gate_low_min_share:
+                for w in low_windows:
+                    evidence["reasons"].append(
+                        f"{w['t']}s 窗口声纹最高分 {w['top_score']} 低于 "
+                        f"{cfg.eligible_gate_min_window_top}，疑似未注册说话人")
+            else:
+                evidence["ignored_low_windows"] = [
+                    {"t": w["t"], "top_score": w["top_score"],
+                     "rms_ratio": w["rms_ratio"],
+                     "voiced_ratio": w.get("voiced_ratio")}
+                    for w in low_windows]
         # isolated-track windows: extraction pulling a loud voice that
         # does not embed as the target speaker
         seg_rms = float(np.sqrt(np.mean(

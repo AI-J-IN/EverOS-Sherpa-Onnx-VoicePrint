@@ -3,7 +3,7 @@ so calibration results can be applied without editing logic."""
 from dataclasses import dataclass, field
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent.parent  # ./
+BASE = Path(__file__).resolve().parent.parent  # voiceprint-test/
 MODELS = BASE / "models"
 
 
@@ -144,6 +144,26 @@ class Config:
     # keep raw-window-only blocking (raw transcript is written as-is).
     eligible_gate_track_weak_self_min: float = 0.30
     eligible_gate_track_weak_rms_ratio_min: float = 0.3
+    # Raw-low-window-only blocking (single path, no isolated track)
+    # needs persistence: real-device long single dictation (20.2s,
+    # whole-segment top 0.902) false-blocked on ONE transient low
+    # window (0.2818 at 4.0s -- pause/weak-voice/noise burst), while
+    # true unregistered interjections produce runs of low windows
+    # (3s interjection in 18s segment: 4 consecutive low windows
+    # 0.07-0.28; 6s: 8). So a lone low window in a long segment is
+    # ignored; block only on >=2 consecutive low loud windows or
+    # low windows >=20% of loud windows (short segments). Identity
+    # and isolated-track rules above are unchanged (AliMeeting
+    # polluted segments were caught by those, not raw-low alone).
+    # Windows also need voiced frames: a mostly-pause window is not
+    # speaker evidence even if a burst lifts its RMS.
+    eligible_gate_low_min_consecutive: int = 2
+    eligible_gate_low_min_share: float = 0.2
+    eligible_gate_window_voiced_ratio_min: float = 0.3
+    # Spectral flatness (median frame): speech 0.15-0.30, AliMeeting
+    # far-field windows <=0.47, white-noise burst 0.84. A loud
+    # noise-like window is not speaker evidence.
+    eligible_gate_window_flatness_max: float = 0.6
 
     # ASR post-processing: remove adjacent repeated CJK segments
     # (isolated-track stutter: 驾驶设置设置/高速高速). Conservative

@@ -193,13 +193,41 @@ def main():
           f"recognized={r.get('recognized_speaker_ids')} "
           f"segments={len(r.get('segments', []))}")
 
+    # Long single dictation with one transient weak/noisy stretch
+    # must stay eligible (eligible-gate persistence fix): A_test x4
+    # with the second copy attenuated + noise (single low window)
+    import struct as _struct
+    def read_pcm(path):
+        with wave.open(str(path), "rb") as w:
+            return w.getparams(), _struct.unpack(
+                f"<{w.getnframes()}h", w.readframes(w.getnframes()))
+    _params, _a = read_pcm(BASE / "aishell/A_test.wav")
+    import random as _random
+    _rng = _random.Random(0)
+    _weak = [int(v * 0.15 + _rng.gauss(0, 0.02) * 32767) for v in _a]
+    _long = list(_a) + _weak + list(_a) + list(_a)
+    _buf = io.BytesIO()
+    with wave.open(_buf, "wb") as w:
+        w.setparams(_params)
+        w.writeframes(_struct.pack(f"<{len(_long)}h", *_long))
+    _body, _ctype = multipart({}, "audio", "long_single.wav",
+                              _buf.getvalue())
+    st, r, dt = c.call("POST", "/api/utterance", _body, _ctype)
+    check("long single transient low window not blocked",
+          st == 200 and r.get("memory_eligible") is True
+          and r.get("degraded_reason") != "unregistered_voice",
+          f"{st} {dt:.2f}s path={r.get('path')} "
+          f"gate={(r.get('eligible_gate') or {}).get('reasons')} "
+          f"ignored={(r.get('eligible_gate') or {}).get('ignored_low_windows')}")
+
     # EverOS memory write (mock transport when service started with
-    # SHERPA_VOICE_EVEROS_MOCK=1; otherwise enabled=false, no write)
+    # SHERPA_VOICE_EVEROS_MOCK=1; without EverOS the eligible text
+    # still lands in the local queue/cache and Ask answers from it)
     st, r, dt = c.upload("/api/utterance", {"write_memory": "true"},
                          BASE / "aishell/A_test.wav")
     mem = r.get("memory") or {}
     tr = r["tracks"][0] if r.get("tracks") else {}
-    if mem.get("enabled"):
+    if mem.get("everos_configured"):
         # async write queue: enqueue returns immediately, worker
         # drains to (mock) EverOS in the background
         check("memory write solo queued (mock)", st == 200
@@ -268,10 +296,32 @@ def main():
         st, q, dt = c.call("GET", "/api/write_queue?status=bogus")
         check("write queue bad status 400", st == 400, f"{st}")
     else:
-        check("memory write disabled without key",
-              st == 200 and mem.get("requested") and not mem.get("enabled")
-              and tr.get("memory_written") is False,
+        check("memory write local queue without EverOS",
+              st == 200 and mem.get("requested") and mem.get("enabled")
+              and mem.get("everos_configured") is False
+              and mem.get("mode") == "async" and mem.get("queued") == 1
+              and tr.get("memory_queued") is True,
               f"{st} memory={mem}")
+        # Ask answers from local cache immediately, no EverOS needed
+        payload = json.dumps({"speaker_id": "apiA",
+                              "question": "产品线怎么应对利润率滑坡？"}
+                             ).encode()
+        st2, r2, dt2 = c.call("POST", "/api/ask", payload,
+                              "application/json")
+        local_ev = [e for e in (r2.get("evidence") or [])
+                    if e.get("source") == "local_cache"]
+        check("ask local cache hit without EverOS",
+              st2 == 200 and r2.get("enabled")
+              and r2.get("local_cache_used", 0) >= 1 and local_ev
+              and "产品线" in local_ev[0]["text"]
+              and r2.get("answer"),
+              f"{st2} {dt2:.2f}s local={local_ev} "
+              f"answer={r2.get('answer')}")
+        st, q, dt = c.call("GET", "/api/write_queue")
+        check("write queue pending without EverOS (not dead)",
+              st == 200 and q.get("pending", 0) >= 1
+              and q.get("dead", 1) == 0,
+              f"{st} pending={q.get('pending')} dead={q.get('dead')}")
 
     # Ask: memory retrieval Q&A (mock EverOS/LLM when service started
     # with SHERPA_VOICE_EVEROS_MOCK=1 / SHERPA_VOICE_REPLY_MOCK=1)
@@ -360,8 +410,7 @@ def main():
     mem = r.get("memory") or {}
     check("claim guest new speaker", st == 200 and r.get("claimed")
           and r.get("created_speaker") and r.get("utterances")
-          and ((mem.get("queued", 0) + mem.get("written", 0)) >= 1
-               if mem.get("enabled") else mem.get("enabled") is False),
+          and (mem.get("queued", 0) + mem.get("written", 0)) >= 1,
           f"{st} {dt:.2f}s memory={mem}")
     st, r, dt = c.call("GET", "/api/guests")
     check("guest gone after claim", st == 200 and r.get("count") == 0,

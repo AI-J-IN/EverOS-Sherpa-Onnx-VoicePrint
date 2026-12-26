@@ -87,8 +87,9 @@
 | 访客认领 Claim | ✅ | 未知说话人暂存为访客（声纹+转写，不写记忆），`GET /api/guests` 查看、`POST /api/guests/{id}/claim` 绑定 speaker_id（新建或追加参考音），可把暂存文本写入 EverOS；前端有认领/删除按钮 |
 | 3D 场景演示 | ❌ | 实用演示页，非官方五大场景 |
 
-Ask/交接单需服务端配置 `EVEROS_API_KEY`，未配置时接口明确返回
-`enabled=false`。接口细节见 `docs/API.md`。
+Ask 未配置 EverOS 时可先靠本地队列缓存答（勾选写入记忆后入队）；
+交接单需服务端配置 `EVEROS_API_KEY`，未配置时返回 `enabled=false`。
+接口细节见 `docs/API.md`。
 
 2026-12-26 真实全链路实测（虚构 Maya/Jules）：叠音拆轨写入 EverOS →
 Ask 按人召回并由 LLM 综合回答（第三方中转 `glm-5.3-flash`，答案带依据、
