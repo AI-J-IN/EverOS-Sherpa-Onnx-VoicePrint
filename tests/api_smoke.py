@@ -14,6 +14,8 @@ on any failed expectation. Cleans up its speakers at the end.
 """
 import argparse
 import base64
+import io
+import wave
 import json
 import sys
 import time
@@ -147,6 +149,26 @@ def main():
     check("dual mix utterance", st == 200 and got == ["apiA", "apiB"],
           f"{st} {dt:.2f}s path={r.get('path')} tracks={got} "
           f"rtf={r.get('rtf')}")
+
+    # eligible gate: enrolled A followed by 3s of unregistered Maya in
+    # one segment must not be memory-eligible (unregistered voice)
+    def wav_frames(path):
+        with wave.open(str(path), "rb") as w:
+            return w.getparams(), w.readframes(w.getnframes())
+    params, frames_a = wav_frames(BASE / "aishell/A_test.wav")
+    _, frames_m = wav_frames(BASE / "demo_wav/voxlock-v1-room-maya.wav")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setparams(params)
+        w.writeframes(frames_a + frames_m[:48000 * params.sampwidth])
+    body, ctype = multipart({}, "audio", "contaminated.wav", buf.getvalue())
+    st, r, dt = c.call("POST", "/api/utterance", body, ctype)
+    check("eligible gate blocks unregistered contamination",
+          st == 200 and not r["memory_eligible"]
+          and r.get("degraded_reason") == "unregistered_voice",
+          f"{st} {dt:.2f}s path={r.get('path')} "
+          f"reason={r.get('degraded_reason')} "
+          f"gate={(r.get('eligible_gate') or {}).get('reasons')}")
 
     # base64 JSON variant
     payload = json.dumps({"audio_base64": base64.b64encode(

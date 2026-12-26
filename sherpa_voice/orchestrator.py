@@ -217,6 +217,107 @@ class Orchestrator:
         resid = np.asarray(mix, dtype=np.float64) - alpha * total
         return round(float(np.mean(resid ** 2) / max(np.mean(np.asarray(mix, dtype=np.float64) ** 2), 1e-12)), 4)
 
+    def _window_tops(self, samples):
+        """2s windows (hop 1s) of raw segment: registry top per window."""
+        cfg = self.cfg
+        win = int(cfg.eligible_gate_window_s * SR)
+        hop = int(cfg.eligible_gate_hop_s * SR)
+        if len(samples) <= win:
+            starts = [0]
+        else:
+            starts = list(range(0, len(samples) - win + 1, hop))
+            if starts[-1] + win < len(samples):
+                starts.append(len(samples) - win)
+        seg_rms = float(np.sqrt(np.mean(
+            np.asarray(samples, dtype=np.float64) ** 2))) or 1e-9
+        out = []
+        for st in starts:
+            w = samples[st:st + win]
+            scores, ranked, _ = self._scores(w)
+            rms = float(np.sqrt(np.mean(w.astype(np.float64) ** 2)))
+            out.append({"t": round(st / SR, 2), "top": ranked[0][0],
+                        "top_score": ranked[0][1],
+                        "rms_ratio": round(rms / seg_rms, 2)})
+        return out
+
+    def _eligible_gate(self, samples, accepted, tracks=None):
+        """Block memory_eligible when windowed evidence shows a voice
+        that is not among the accepted speakers (unregistered
+        contamination / missed speaker). See Config.eligible_gate_*.
+        Returns evidence dict; caller applies block to result."""
+        cfg = self.cfg
+        evidence = {"blocked": False, "reasons": []}
+        if not cfg.eligible_gate_enabled:
+            evidence["disabled"] = True
+            return evidence
+        if len(samples) / SR < cfg.eligible_gate_min_duration_s:
+            evidence["skipped_short"] = True
+            return evidence
+        windows = self._window_tops(samples)
+        evidence["windows"] = windows
+        loud = [w for w in windows
+                if w["rms_ratio"] >= cfg.eligible_gate_window_rms_ratio_min]
+        if loud:
+            evidence["min_window_top"] = min(w["top_score"] for w in loud)
+        low_windows = [w for w in loud
+                       if w["top_score"] < cfg.eligible_gate_min_window_top]
+        for w in loud:
+            if w["top"] not in accepted and \
+                    w["top_score"] >= cfg.eligible_gate_identity_min:
+                evidence["reasons"].append(
+                    f"{w['t']}s 窗口说话人疑似 {w['top']}"
+                    f"（{w['top_score']}），不在已认出说话人内")
+        if low_windows and not tracks:
+            for w in low_windows:
+                evidence["reasons"].append(
+                    f"{w['t']}s 窗口声纹最高分 {w['top_score']} 低于 "
+                    f"{cfg.eligible_gate_min_window_top}，疑似未注册说话人")
+        # isolated-track windows: extraction pulling a loud voice that
+        # does not embed as the target speaker
+        seg_rms = float(np.sqrt(np.mean(
+            np.asarray(samples, dtype=np.float64) ** 2))) or 1e-9
+        track_evidence = {}
+        for name, tr in (tracks or {}).items():
+            iso = tr.get("isolated_samples")
+            if iso is None:
+                continue
+            win = int(cfg.eligible_gate_window_s * SR)
+            hop = int(cfg.eligible_gate_hop_s * SR)
+            if len(iso) <= win:
+                starts = [0]
+            else:
+                starts = list(range(0, len(iso) - win + 1, hop))
+                if starts[-1] + win < len(iso):
+                    starts.append(len(iso) - win)
+            rows = []
+            for st in starts:
+                w = iso[st:st + win]
+                scores, _, _ = self._scores(w)
+                rms = float(np.sqrt(np.mean(w.astype(np.float64) ** 2)))
+                rows.append({"t": round(st / SR, 2),
+                             "self": scores[name],
+                             "rms_ratio": round(rms / seg_rms, 2)})
+            track_evidence[name] = rows
+            weak_reported = False
+            for r in rows:
+                if r["self"] < cfg.eligible_gate_track_self_min and \
+                        r["rms_ratio"] >= cfg.eligible_gate_track_rms_ratio_min:
+                    evidence["reasons"].append(
+                        f"{name} 隔离轨 {r['t']}s 窗口自分数 {r['self']} "
+                        f"且能量高，疑似抽入未注册人声")
+                elif low_windows and not weak_reported and \
+                        r["self"] < cfg.eligible_gate_track_weak_self_min and \
+                        r["rms_ratio"] >= cfg.eligible_gate_track_weak_rms_ratio_min:
+                    weak_reported = True
+                    evidence["reasons"].append(
+                        f"窗口声纹最高分 {evidence['min_window_top']} 偏低且 "
+                        f"{name} 隔离轨 {r['t']}s 窗口自分数 {r['self']}，"
+                        "疑似未注册说话人污染")
+        if track_evidence:
+            evidence["track_windows"] = track_evidence
+        evidence["blocked"] = bool(evidence["reasons"])
+        return evidence
+
     def _emit_log(self, entry):
         with self._log_lock:
             self.log.append(entry)
@@ -289,6 +390,18 @@ class Orchestrator:
                 result["asr_dedupe"] = dedupe
             return text
 
+        def apply_eligible_gate(accepted, tracks=None):
+            """Final contamination gate before memory_eligible=True."""
+            if not result["memory_eligible"]:
+                return
+            gate = self._eligible_gate(samples, accepted, tracks)
+            result["eligible_gate"] = gate
+            if gate["blocked"]:
+                result["memory_eligible"] = False
+                result["degraded"] = True
+                result["degraded_reason"] = "unregistered_voice"
+                result["degrade_reasons"].extend(gate["reasons"])
+
         # residual-first speaker-count evidence: whenever a dominant
         # speaker is plausible, isolate them on the loudest window.
         # Low residual + raw single-accept => single, clearing any
@@ -315,6 +428,7 @@ class Orchestrator:
                 result["speakers"] = [
                     speaker_entry(top, text, top_score, margin)]
                 result["memory_eligible"] = not short
+                apply_eligible_gate([top])
                 return finish("single")
             resid_high = (fast["residual_ratio"] is not None
                           and fast["residual_ratio"]
@@ -354,6 +468,7 @@ class Orchestrator:
             if single_accept:
                 result["speakers"] = [speaker_entry(top, text, top_score, margin)]
                 result["memory_eligible"] = not short
+                apply_eligible_gate([top])
                 return finish("single")
             result["degraded"] = True
             result["degrade_reasons"].append(
@@ -419,6 +534,8 @@ class Orchestrator:
                               tr["margin"], dedupe=tr.get("asr_dedupe"))
                 for tr in kept]
             result["memory_eligible"] = not short and not result["degraded"]
+            apply_eligible_gate([tr["speaker"] for tr in kept],
+                                {tr["speaker"]: tr for tr in kept})
             return finish("multi")
 
         # probe: dominant speaker plausible; probe candidates in
@@ -508,6 +625,7 @@ class Orchestrator:
                         top, first["text"], first["self_score"],
                         first["margin"], dedupe=first.get("asr_dedupe"))]
                     result["memory_eligible"] = not short
+                    apply_eligible_gate([top], {top: first})
                     return finish("single")
             if sim > cfg.text_similarity_max or not first["verified"]:
                 # probe verified but dominant track is a fake / unverified:
@@ -528,6 +646,9 @@ class Orchestrator:
                               dedupe=verified_probe.get("asr_dedupe")),
             ]
             result["memory_eligible"] = not short and not result["degraded"]
+            apply_eligible_gate(
+                [top, verified_probe["speaker"]],
+                {top: first, verified_probe["speaker"]: verified_probe})
             return finish("probe")
 
         # all probes failed: clean single vs stranger vs unseparated
@@ -553,6 +674,7 @@ class Orchestrator:
                 result["residual_ratio"] <= cfg.residual_ratio_max:
             result["speakers"] = [speaker_entry(top, text, top_score, margin)]
             result["memory_eligible"] = not short
+            apply_eligible_gate([top], {top: first} if first else None)
             return finish("single")
         result["degraded"] = True
         if top_score < cfg.single_threshold:

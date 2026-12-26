@@ -104,6 +104,47 @@ class Config:
     # same-sex/noise failures leave >=0.21.
     residual_ratio_max: float = 0.15
 
+    # Eligible gate vs unregistered-voice contamination (real-meeting
+    # fix, 2026-12-26): AliMeeting far-field, 2 of 4 speakers enrolled,
+    # 4/7 eligible segments contained >=1s of unregistered speech --
+    # whole-segment scores and residual energy (<=0.15) did not catch
+    # it, and the residual waveform still embeds as the enrolled
+    # speaker (far-field isolation leakage), so residual embedding/ASR
+    # is not discriminative. Windowed evidence is: 2s windows (hop 1s)
+    # of the raw segment -- polluted eligible segments had a loud
+    # window whose registry top score was 0.411/0.435/0.491 (3/4; the
+    # 4th, unregistered overlap under a dominant enrolled speaker,
+    # min 0.549) or an isolated-track window with self score
+    # 0.105-0.282 at track RMS >= segment RMS (extraction pulled the
+    # unregistered voice); clean AliMeeting singles min window top
+    # 0.788, synthetic clean mixes (aishell/room/drive) min 0.457-0.602
+    # and track-window self >=0.322 only at RMS ratio <1.0. A loud
+    # window whose top speaker is not among the accepted speakers
+    # (>=0.55) is a missed/contaminating voice by identity. Small
+    # calibration sample -- all lines are config; disable with
+    # eligible_gate_enabled=False. Noise/reverb can depress window
+    # scores: gate may trade eligible recall for contamination safety
+    # there (measured in complex_test rerun, see FIX report).
+    eligible_gate_enabled: bool = True
+    eligible_gate_window_s: float = 2.0
+    eligible_gate_hop_s: float = 1.0
+    eligible_gate_min_duration_s: float = 4.0
+    eligible_gate_min_window_top: float = 0.50
+    eligible_gate_window_rms_ratio_min: float = 0.4
+    eligible_gate_identity_min: float = 0.55
+    eligible_gate_track_self_min: float = 0.35
+    eligible_gate_track_rms_ratio_min: float = 1.0
+    # Weak combination (room_mix calibration): a clean synthetic pair
+    # can dip one raw window to 0.457, so when isolated tracks exist a
+    # low raw window only blocks together with a low-self track window
+    # (polluted AliMeeting pair: raw 0.4915 + track self 0.094-0.198;
+    # room_mix track self min 0.68; complex_test clean hetero/noise
+    # pairs that false-blocked at weak-self 0.45 had track self
+    # 0.326/0.328, hence 0.30). Single paths without a full track
+    # keep raw-window-only blocking (raw transcript is written as-is).
+    eligible_gate_track_weak_self_min: float = 0.30
+    eligible_gate_track_weak_rms_ratio_min: float = 0.3
+
     # ASR post-processing: remove adjacent repeated CJK segments
     # (isolated-track stutter: 驾驶设置设置/高速高速). Conservative
     # rules + whitelist in audio_utils.dedupe_asr_text; removals are

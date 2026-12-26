@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **未注册者污染个人记忆**：eligible 前加分窗门——2s 窗声纹
+  证据（窗口说话人不在已认出集合 / 隔离轨窗自分数过低 /
+  窗最高分低且隔离轨窗自分数低）疑似未注册人声时
+  `memory_eligible=false`、`degraded_reason="unregistered_voice"`，
+  文本仍返回但不写个人记忆；响应带 `eligible_gate` 证据明细，
+  配置 `eligible_gate_*` 可调可关。AliMeeting 真实会议复测：
+  eligible 含未注册人声 4/7 → 0/2；原回归双人 6/6、
+  complex 44 用例认出与 eligible 逐项不变。
+
 ### 新增
 
 - **访客认领 Claim**：未知说话人暂存为访客记录（声纹+参考音+

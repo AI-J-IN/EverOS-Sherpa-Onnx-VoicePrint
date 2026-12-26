@@ -381,7 +381,7 @@ class VoiceService:
         out["top_speaker_id"] = out.pop("top", None)
         out["second_speaker_id"] = out.pop("second", None)
         for opt in ("probe", "probes", "probe_candidates", "single_accept",
-                    "asr_dedupe",
+                    "asr_dedupe", "degraded_reason", "eligible_gate",
                     "fast_single_check",
                     "candidate_tracks", "track_text_similarity"):
             if opt in seg:
