@@ -5,67 +5,227 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>sherpa_voice 演示 — 双人叠音拆轨 + 声纹 + 按人记忆</title>
 <style>
-  :root{--bg:#0f1419;--card:#1a222c;--line:#2b3644;--text:#e6edf3;--muted:#8b98a5;
-        --accent:#2f81f7;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+  :root{--bg:#0b1017;--card:#141c26;--card2:#0d141d;--line:#263242;
+        --text:#e6edf3;--muted:#8b98a5;--accent:#2f81f7;--accent2:#1f6feb;
+        --ok:#3fb950;--warn:#d29922;--bad:#f85149;--violet:#bc8cff;
+        --radius:14px}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);
+  html{scroll-behavior:smooth}
+  body{margin:0;background:
+         radial-gradient(900px 420px at 15% -10%,rgba(47,129,247,.16),transparent 60%),
+         radial-gradient(800px 380px at 90% -10%,rgba(188,140,255,.10),transparent 60%),
+         var(--bg);
+       color:var(--text);
        font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-  header{padding:20px 24px 8px}
-  h1{font-size:20px;margin:0 0 4px}
-  .sub{color:var(--muted);font-size:13px}
-  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));
-       gap:16px;padding:16px 24px 32px;max-width:1200px;margin:0 auto}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
-  .card h2{font-size:15px;margin:0 0 12px}
+  header{padding:24px 24px 4px;max-width:1240px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 4px;letter-spacing:.2px}
+  h1 .dot{color:var(--accent)}
+  .sub{color:var(--muted);font-size:13px;line-height:1.6}
+  .pills{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;
+    padding:4px 11px;border-radius:99px;border:1px solid var(--line);
+    background:rgba(20,28,38,.8);color:var(--muted)}
+  .pill .led{width:7px;height:7px;border-radius:50%;background:var(--muted)}
+  .pill.on{color:var(--text)} .pill.on .led{background:var(--ok);
+    box-shadow:0 0 6px var(--ok)}
+  .pill.off .led{background:var(--warn)}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));
+       gap:16px;padding:16px 24px 36px;max-width:1240px;margin:0 auto}
+  .card{background:linear-gradient(180deg,var(--card),var(--card2));
+    border:1px solid var(--line);border-radius:var(--radius);padding:18px;
+    min-width:0;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+  .card.wide{grid-column:1/-1}
+  .card h2{font-size:15px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+  .card h2 .step{display:inline-flex;align-items:center;justify-content:center;
+    width:22px;height:22px;border-radius:7px;background:var(--accent2);
+    color:#fff;font-size:12px;font-weight:700;flex:none}
   label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
-  input[type=text],input[type=password],select{width:100%;padding:8px 10px;border-radius:8px;
-    border:1px solid var(--line);background:#0d1117;color:var(--text);font-size:14px}
-  button{background:var(--accent);color:#fff;border:0;border-radius:8px;
-    padding:8px 14px;font-size:14px;cursor:pointer;margin:8px 6px 0 0}
-  button.secondary{background:#21262d;border:1px solid var(--line);color:var(--text)}
+  input[type=text],input[type=password],select{width:100%;padding:9px 11px;
+    border-radius:9px;border:1px solid var(--line);background:#0a0f16;
+    color:var(--text);font-size:14px;outline:none}
+  input:focus,select:focus{border-color:var(--accent)}
+  button{background:var(--accent);color:#fff;border:0;border-radius:9px;
+    padding:9px 15px;font-size:14px;cursor:pointer;margin:8px 6px 0 0;
+    transition:filter .15s}
+  button:hover:not(:disabled){filter:brightness(1.15)}
+  button.secondary{background:#1c2735;border:1px solid var(--line);color:var(--text)}
   button.danger{background:transparent;border:1px solid var(--bad);color:var(--bad);
-    padding:2px 10px;font-size:12px;margin:0}
+    padding:3px 11px;font-size:12px;margin:0;flex:none}
+  button.small{padding:4px 12px;font-size:12px;margin:0}
   button:disabled{opacity:.45;cursor:not-allowed}
-  button.recording{background:var(--bad)}
+  button.recording{background:var(--bad);animation:pulse 1.2s infinite}
+  @keyframes pulse{50%{filter:brightness(1.35)}}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  .hint{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.6}
-  .status{font-size:13px;margin-top:10px;white-space:pre-wrap;word-break:break-all}
+  .hint{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.65}
+  .status{font-size:13px;margin-top:10px;white-space:pre-wrap;word-break:break-word}
   .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)}
-  .speaker{display:flex;justify-content:space-between;align-items:center;
-    padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
-  .speaker:last-child{border-bottom:0}
-  .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;
-    border:1px solid var(--line);color:var(--muted);margin-left:6px}
-  .tag.ok{color:var(--ok);border-color:var(--ok)}
-  .tag.warn{color:var(--warn);border-color:var(--warn)}
-  .track{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:10px}
-  .track .who{font-weight:600}
-  .track .text{margin-top:4px;line-height:1.6}
-  .track .meta{font-size:12px;color:var(--muted);margin-top:6px}
-  audio{width:100%;margin-top:8px}
-  .switch{display:flex;align-items:center;gap:8px;font-size:13px;margin-top:12px}
+  audio{width:100%;margin-top:10px}
+  .switch{display:flex;align-items:center;gap:8px;font-size:13px;margin-top:12px;
+    color:var(--text)}
   .switch input{width:auto}
   .modes{display:flex;gap:0;margin-bottom:12px;border:1px solid var(--line);
-    border-radius:8px;overflow:hidden}
-  .modes button{flex:1;margin:0;border-radius:0;background:#0d1117;color:var(--muted)}
+    border-radius:9px;overflow:hidden}
+  .modes button{flex:1;margin:0;border-radius:0;background:#0a0f16;color:var(--muted)}
   .modes button.active{background:var(--accent);color:#fff}
-  .answer{border:1px solid var(--ok);border-radius:10px;padding:12px;margin-top:10px;
-    line-height:1.7;white-space:pre-wrap}
-  .evidence{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.7}
-  pre.md{background:#0d1117;border:1px solid var(--line);border-radius:10px;
-    padding:12px;white-space:pre-wrap;word-break:break-all;font-size:13px;
-    max-height:420px;overflow:auto}
+  /* 状态徽章 */
+  .tag{display:inline-block;font-size:11px;padding:1px 8px;border-radius:99px;
+    border:1px solid var(--line);color:var(--muted);margin-left:6px;
+    vertical-align:1px;white-space:nowrap}
+  .tag.ok{color:var(--ok);border-color:rgba(63,185,80,.55);
+    background:rgba(63,185,80,.10)}
+  .tag.warn{color:var(--warn);border-color:rgba(210,153,34,.55);
+    background:rgba(210,153,34,.10)}
+  .tag.bad{color:var(--bad);border-color:rgba(248,81,73,.55);
+    background:rgba(248,81,73,.10)}
+  .tag.info{color:#79b8ff;border-color:rgba(47,129,247,.55);
+    background:rgba(47,129,247,.12)}
+  .tag.violet{color:var(--violet);border-color:rgba(188,140,255,.5);
+    background:rgba(188,140,255,.10)}
+  /* 头像色块 */
+  .avatar{display:inline-flex;align-items:center;justify-content:center;
+    width:38px;height:38px;border-radius:11px;color:#fff;font-weight:700;
+    font-size:16px;flex:none;text-shadow:0 1px 2px rgba(0,0,0,.4)}
+  .avatar.sm{width:30px;height:30px;border-radius:9px;font-size:13px}
+  /* 说话人 / 访客列表 */
+  .speaker{display:flex;justify-content:space-between;align-items:center;gap:10px;
+    padding:9px 0;border-bottom:1px solid var(--line);font-size:14px;min-width:0}
+  .speaker:last-child{border-bottom:0}
+  .speaker .who{display:flex;align-items:center;gap:10px;min-width:0}
+  .speaker .who .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .speaker .acts{display:flex;gap:6px;flex:none}
+  /* 录音条：实时波形 + 时长 + 音量 */
+  #rec-bar{position:sticky;top:12px;z-index:20;display:none;align-items:center;
+    gap:14px;background:rgba(13,20,29,.94);border:1px solid var(--bad);
+    border-radius:var(--radius);padding:12px 16px;margin:12px 24px 0;
+    max-width:1192px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+  #rec-bar.show{display:flex}
+  #rec-bar .rec-dot{width:11px;height:11px;border-radius:50%;background:var(--bad);
+    flex:none;animation:pulse 1s infinite}
+  #rec-wave{flex:1;min-width:0;height:52px;display:block}
+  #rec-meta{font-size:12px;color:var(--muted);white-space:nowrap;text-align:right}
+  #rec-time{font-size:18px;color:var(--text);font-variant-numeric:tabular-nums;
+    font-weight:700}
+  #rec-level-wrap{width:90px;height:6px;border-radius:3px;background:#1c2735;
+    margin-top:5px;overflow:hidden}
+  #rec-level{height:100%;width:0;background:linear-gradient(90deg,var(--ok),
+    var(--warn),var(--bad));transition:width .06s linear}
+  #rec-stop{margin:0;flex:none}
+  /* 拆轨过程：路径步骤条 */
+  .segment{border:1px solid var(--line);border-radius:12px;padding:14px;
+    margin-top:12px;background:rgba(10,15,22,.55);min-width:0}
+  .segment-head{display:flex;justify-content:space-between;gap:10px;
+    flex-wrap:wrap;font-size:12px;color:var(--muted);margin-bottom:12px}
+  .steps{display:flex;align-items:flex-start;gap:0;margin:4px 0 14px}
+  .step-item{flex:1;text-align:center;position:relative;min-width:0}
+  .step-item .ball{width:26px;height:26px;border-radius:50%;margin:0 auto;
+    display:flex;align-items:center;justify-content:center;font-size:12px;
+    background:#1c2735;border:1px solid var(--line);color:var(--muted);
+    position:relative;z-index:1}
+  .step-item::before{content:"";position:absolute;top:13px;left:-50%;
+    width:100%;height:2px;background:var(--line)}
+  .step-item:first-child::before{display:none}
+  .step-item.done .ball{background:var(--accent2);border-color:var(--accent);
+    color:#fff}
+  .step-item.done::before{background:var(--accent)}
+  .step-item.alert .ball{background:rgba(210,153,34,.18);
+    border-color:var(--warn);color:var(--warn)}
+  .step-item .cap{font-size:11px;color:var(--muted);margin-top:5px;
+    line-height:1.45;word-break:break-word;padding:0 2px}
+  .step-item.done .cap,.step-item.alert .cap{color:var(--text)}
+  /* 分数条 / 候选排行 */
+  .bar-row{display:grid;grid-template-columns:minmax(64px,110px) 1fr 52px;
+    gap:10px;align-items:center;font-size:12px;margin:6px 0}
+  .bar-row .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    color:var(--muted)}
+  .bar-row .nm b{color:var(--text)}
+  .bar-track{position:relative;height:10px;border-radius:5px;background:#1c2735;
+    overflow:visible}
+  .bar-fill{height:100%;border-radius:5px;background:var(--accent);
+    min-width:2px;transition:width .5s ease}
+  .bar-fill.ok{background:var(--ok)} .bar-fill.warn{background:var(--warn)}
+  .bar-fill.bad{background:var(--bad)} .bar-fill.muted{background:#44536a}
+  .bar-gate{position:absolute;top:-3px;width:2px;height:16px;
+    background:var(--warn);opacity:.85}
+  .bar-val{font-variant-numeric:tabular-nums;text-align:right;color:var(--text)}
+  .rank-title{font-size:12px;color:var(--muted);margin:12px 0 2px}
+  /* 说话人轨卡片 */
+  .track{display:flex;gap:12px;border:1px solid var(--line);border-radius:12px;
+    padding:13px;margin-top:10px;background:var(--card);min-width:0}
+  .track .body{flex:1;min-width:0}
+  .track .who{font-weight:700;font-size:15px}
+  .track .text{margin-top:5px;line-height:1.65;word-break:break-word}
+  .track .meta{font-size:12px;color:var(--muted);margin-top:7px;line-height:1.6}
+  .track .score-line{display:grid;grid-template-columns:64px 1fr 52px;gap:10px;
+    align-items:center;font-size:12px;color:var(--muted);margin-top:9px}
+  .reason{font-size:12px;line-height:1.65;margin-top:9px;padding:8px 11px;
+    border-radius:9px;background:rgba(210,153,34,.08);
+    border:1px solid rgba(210,153,34,.35);color:#e8c476;word-break:break-word}
+  .reason.bad{background:rgba(248,81,73,.08);border-color:rgba(248,81,73,.4);
+    color:#ffa198}
+  /* 写入队列面板 */
+  .queue-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  .qstat{border:1px solid var(--line);border-radius:11px;padding:11px 6px;
+    text-align:center;background:rgba(10,15,22,.55)}
+  .qstat .n{font-size:22px;font-weight:800;font-variant-numeric:tabular-nums}
+  .qstat .l{font-size:11px;color:var(--muted);margin-top:2px}
+  .qstat.pending .n{color:var(--warn)} .qstat.processing .n{color:#79b8ff}
+  .qstat.done .n{color:var(--ok)} .qstat.dead .n{color:var(--bad)}
+  .qrow{display:flex;gap:9px;align-items:baseline;font-size:12px;
+    padding:7px 0;border-bottom:1px solid var(--line);min-width:0}
+  .qrow:last-child{border-bottom:0}
+  .qrow .txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap;color:var(--muted)}
+  .qrow .txt b{color:var(--text)}
+  .qrow .when{color:var(--muted);flex:none;font-variant-numeric:tabular-nums}
+  /* Ask 答案卡 */
+  .answer-card{border:1px solid rgba(63,185,80,.5);border-radius:12px;
+    padding:14px;margin-top:12px;background:rgba(63,185,80,.05);min-width:0}
+  .answer-card.refused{border-color:rgba(210,153,34,.55);
+    background:rgba(210,153,34,.05)}
+  .answer-card .q{font-size:13px;color:var(--muted);line-height:1.6;
+    word-break:break-word}
+  .answer-card .a{font-size:15px;line-height:1.75;margin-top:8px;
+    white-space:pre-wrap;word-break:break-word}
+  .evidence-item{border-top:1px dashed var(--line);padding:9px 0 2px;
+    margin-top:9px;font-size:13px;line-height:1.65;min-width:0}
+  .evidence-item .txt{word-break:break-word}
+  .evidence-item .score-line{display:grid;grid-template-columns:52px 1fr 52px;
+    gap:10px;align-items:center;font-size:12px;color:var(--muted);
+    margin-top:6px}
+  pre.md{background:#0a0f16;border:1px solid var(--line);border-radius:11px;
+    padding:13px;white-space:pre-wrap;word-break:break-word;font-size:13px;
+    max-height:420px;overflow:auto;line-height:1.65}
+  @media (max-width:560px){
+    header{padding:18px 14px 2px} main{padding:12px 14px 28px}
+    #rec-bar{margin:10px 14px 0;gap:10px;padding:10px 12px}
+    #rec-level-wrap{width:56px}
+    .queue-stats{grid-template-columns:repeat(2,1fr)}
+    .step-item .cap{font-size:10px}
+    .bar-row{grid-template-columns:minmax(52px,84px) 1fr 46px}
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>sherpa_voice 演示</h1>
+  <h1>sherpa_voice 演示<span class="dot">.</span></h1>
   <div class="sub">双人叠音拆轨 · 声纹识别 · 转写 · EverOS 按人记忆（本地 CPU 推理）</div>
-  <div class="sub" id="health">正在连接服务…</div>
+  <div class="pills" id="health-pills"><span class="pill"><span class="led"></span>正在连接服务…</span></div>
 </header>
+
+<div id="rec-bar" role="status" aria-label="录音中">
+  <span class="rec-dot"></span>
+  <canvas id="rec-wave" width="640" height="52"></canvas>
+  <div id="rec-meta">
+    <div id="rec-time">0.0s</div>
+    <div id="rec-label">录音中</div>
+    <div id="rec-level-wrap"><div id="rec-level"></div></div>
+  </div>
+  <button id="rec-stop" class="recording">■ 停止</button>
+</div>
+
 <main>
   <section class="card">
-    <h2>1. 注册说话人</h2>
+    <h2><span class="step">1</span>注册说话人</h2>
     <label>说话人 ID（英文/数字）</label>
     <input type="text" id="reg-id" placeholder="如 alice">
     <label>显示名</label>
@@ -78,10 +238,8 @@
     <div class="row">
       <button id="reg-rec">● 录音注册</button>
       <button class="secondary" id="reg-append">录音追加参考音</button>
-      <label class="secondary" style="margin:8px 0 0">
-        <button class="secondary" id="reg-file-btn" type="button">上传音频注册</button>
-        <input type="file" id="reg-file" accept="audio/*" hidden>
-      </label>
+      <button class="secondary" id="reg-file-btn" type="button">上传音频注册</button>
+      <input type="file" id="reg-file" accept="audio/*" hidden>
     </div>
     <audio id="reg-audio" controls hidden></audio>
     <div class="hint">建议在安静环境连续说 5 秒以上。追加参考音：同一人多录几条，
@@ -91,7 +249,7 @@
   </section>
 
   <section class="card">
-    <h2>2. 已注册说话人</h2>
+    <h2><span class="step">2</span>已注册说话人</h2>
     <div id="speakers"><span class="hint">加载中…</span></div>
     <button class="secondary" id="refresh-speakers">刷新</button>
   </section>
@@ -107,7 +265,20 @@
   </section>
 
   <section class="card">
-    <h2>3. 识别 / 问答</h2>
+    <h2>写入队列（异步记忆）</h2>
+    <div class="queue-stats">
+      <div class="qstat pending"><div class="n" id="q-pending">–</div><div class="l">待写入 pending</div></div>
+      <div class="qstat processing"><div class="n" id="q-processing">–</div><div class="l">抽取中 processing</div></div>
+      <div class="qstat done"><div class="n" id="q-done">–</div><div class="l">已完成 done</div></div>
+      <div class="qstat dead"><div class="n" id="q-dead">–</div><div class="l">失败 dead</div></div>
+    </div>
+    <div class="hint" id="q-worker">记忆先毫秒落盘本地队列，后台再抽取进 EverOS；刚说的话可先从本地缓存回答。</div>
+    <div id="q-recent"></div>
+    <button class="secondary" id="refresh-queue">刷新队列</button>
+  </section>
+
+  <section class="card wide">
+    <h2><span class="step">3</span>识别 / 问答</h2>
     <div class="modes">
       <button id="mode-remember" class="active">Remember（识别+记）</button>
       <button id="mode-ask">Ask（问记忆）</button>
@@ -122,14 +293,15 @@
     </div>
     <audio id="utt-audio" controls hidden></audio>
     <label class="switch"><input type="checkbox" id="write-memory">
-      识别后写入 EverOS 长期记忆（需服务端已配置 EVEROS_API_KEY）</label>
+      识别后写入 EverOS 长期记忆（需服务端已配置 EVEROS_API_KEY；异步入队，毫秒返回）</label>
     <label>记忆 session 策略</label>
     <select id="session-strategy">
       <option value="per_user">per_user（个人记忆，互不可见）</option>
       <option value="shared">shared（共享记忆，互相可见）</option>
     </select>
     <div class="hint">两个人同时说话也可以：系统会拆轨并分别认人。
-      认不准、访客、降级、短于 3 秒的内容不会写入记忆。</div>
+      认不准、访客、降级、短于 3 秒、疑似未注册人声污染的内容不会写入记忆，
+      原因会在下方卡片里说明。</div>
     <div class="status" id="utt-status"></div>
     <div id="result"></div>
     </div>
@@ -148,6 +320,8 @@
       <button id="ask-send">文本提问</button>
       <div class="hint">录音提问先用声纹认人，访客/认不准不检索记忆。
         90 秒内同一人的短追问会自动带上上一句问题。
+        依据会标注来源：本地缓存（刚说、未抽取完）或 EverOS 长期记忆；
+        相关度低于门控线直接拒答、不编造。
         朗读用浏览器 speechSynthesis，依赖本机中文语音；无中文语音时可能读不出或发音不准。</div>
       <div class="status" id="ask-status"></div>
       <div id="ask-result"></div>
@@ -155,7 +329,7 @@
   </section>
 
   <section class="card">
-    <h2>4. 交接单（按人汇总记忆）</h2>
+    <h2><span class="step">4</span>交接单（按人汇总记忆）</h2>
     <label>选择说话人</label>
     <div id="handoff-speakers"><span class="hint">加载中…</span></div>
     <label>主题（可选，留空取近期记忆）</label>
@@ -181,8 +355,10 @@
 const $ = id => document.getElementById(id);
 const tokenInput = $("token");
 tokenInput.value = sessionStorage.getItem("sherpa_token") || "";
-tokenInput.addEventListener("change", () =>
-  sessionStorage.setItem("sherpa_token", tokenInput.value.trim()));
+tokenInput.addEventListener("change", () => {
+  sessionStorage.setItem("sherpa_token", tokenInput.value.trim());
+  loadSpeakers(); loadGuests(); loadQueue(); loadHealth();
+});
 
 function authHeaders() {
   const t = tokenInput.value.trim();
@@ -204,20 +380,113 @@ async function api(path, options = {}) {
 function setStatus(id, text, cls) {
   const el = $(id); el.textContent = text; el.className = "status " + (cls || "");
 }
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
 
-/* ---------- 录音：getUserMedia + MediaRecorder，停止后转 16kHz WAV ---------- */
+/* ---------- 说话人配色与头像（按 ID 稳定取色） ---------- */
+const PALETTE = ["#2f81f7", "#3fb950", "#d29922", "#f85149", "#bc8cff",
+                 "#39c5cf", "#f778ba", "#e3b341", "#56d364", "#79b8ff"];
+function speakerColor(id) {
+  if (!id) return "#57606a";
+  let h = 0;
+  for (const ch of String(id)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+function avatarHtml(id, name, small) {
+  const label = (name || id || "?").trim();
+  const initial = label ? [...label][0].toUpperCase() : "?";
+  return '<span class="avatar' + (small ? " sm" : "") +
+    '" style="background:' + speakerColor(id) + '">' +
+    escapeHtml(initial) + "</span>";
+}
+function fmtScore(v) {
+  return v == null || isNaN(v) ? "–" : Number(v).toFixed(3);
+}
+function scoreBar(score, cls, gate) {
+  const pct = Math.max(0, Math.min(1, Number(score) || 0)) * 100;
+  const gateHtml = gate != null
+    ? '<span class="bar-gate" style="left:' +
+      (Math.max(0, Math.min(1, gate)) * 100) + '%" title="门控线 ' + gate + '"></span>'
+    : "";
+  return '<div class="bar-track"><div class="bar-fill ' + (cls || "") +
+    '" style="width:' + pct + '%"></div>' + gateHtml + "</div>";
+}
+function scoreClass(score) {
+  if (score == null) return "muted";
+  if (score >= 0.55) return "ok";
+  if (score >= 0.45) return "warn";
+  return "bad";
+}
+
+/* ---------- 录音：getUserMedia + MediaRecorder + 实时波形 ---------- */
 let recorder = null, chunks = [], recTarget = null;
+let recCtx = null, recAnalyser = null, recRaf = 0, recStartedAt = 0;
+function startWaveform(stream, label) {
+  const bar = $("rec-bar"), canvas = $("rec-wave");
+  $("rec-label").textContent = label || "录音中";
+  bar.classList.add("show");
+  recStartedAt = performance.now();
+  try {
+    recCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = recCtx.createMediaStreamSource(stream);
+    recAnalyser = recCtx.createAnalyser();
+    recAnalyser.fftSize = 2048;
+    src.connect(recAnalyser);
+  } catch (e) { recAnalyser = null; }
+  const data = new Uint8Array(recAnalyser ? recAnalyser.fftSize : 0);
+  const draw = () => {
+    const w = canvas.clientWidth || 640, h = 52;
+    if (canvas.width !== w) canvas.width = w;
+    const g = canvas.getContext("2d");
+    if (!g) { recRaf = requestAnimationFrame(draw); return; }
+    g.clearRect(0, 0, w, h);
+    g.strokeStyle = "rgba(139,152,165,.35)";
+    g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+    let level = 0;
+    if (recAnalyser) {
+      recAnalyser.getByteTimeDomainData(data);
+      g.strokeStyle = "#f85149"; g.lineWidth = 2; g.beginPath();
+      const step = Math.max(1, Math.floor(data.length / w));
+      for (let x = 0; x < w; x++) {
+        const v = (data[x * step] - 128) / 128;
+        level = Math.max(level, Math.abs(v));
+        const y = h / 2 + v * (h / 2 - 3);
+        x === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+      }
+      g.stroke();
+    }
+    $("rec-level").style.width = Math.min(100, level * 140) + "%";
+    $("rec-time").textContent =
+      ((performance.now() - recStartedAt) / 1000).toFixed(1) + "s";
+    recRaf = requestAnimationFrame(draw);
+  };
+  draw();
+}
+function stopWaveform() {
+  cancelAnimationFrame(recRaf);
+  if (recCtx) { recCtx.close().catch(() => {}); recCtx = null; }
+  recAnalyser = null;
+  $("rec-bar").classList.remove("show");
+  $("rec-level").style.width = "0";
+}
+$("rec-stop").onclick = () => {
+  if (recorder && recorder.state === "recording") recorder.stop();
+};
 async function toggleRecord(button, onDone) {
   if (recorder && recorder.state === "recording") { recorder.stop(); return; }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error("当前环境不支持麦克风（需 localhost 或 https），请改用上传音频");
   }
+  stopSpeaking();  // 开口即打断朗读
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   chunks = []; recTarget = { button, onDone, stream };
   recorder = new MediaRecorder(stream);
   recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   recorder.onstop = async () => {
     stream.getTracks().forEach(t => t.stop());
+    stopWaveform();
     button.textContent = button.dataset.label;
     button.classList.remove("recording");
     try {
@@ -230,6 +499,7 @@ async function toggleRecord(button, onDone) {
   button.textContent = "■ 停止录音";
   button.classList.add("recording");
   recorder.start();
+  startWaveform(stream, button.dataset.label.replace("● ", ""));
 }
 async function blobToWav16k(blob) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -288,15 +558,20 @@ $("reg-file-btn").onclick = () => $("reg-file").click();
 $("reg-file").onchange = e => { if (e.target.files[0]) doRegister(e.target.files[0], false); };
 
 /* ---------- 说话人列表 ---------- */
+let speakerNames = {};
 async function loadSpeakers() {
   try {
     const r = await api("/api/speakers");
+    speakerNames = {};
+    r.speakers.forEach(s => { speakerNames[s.speaker_id] = s.name; });
     $("speakers").innerHTML = r.count === 0
       ? '<span class="hint">还没有注册说话人，先在左侧注册。</span>'
       : r.speakers.map(s =>
-          '<div class="speaker"><span>' + escapeHtml(s.name) +
+          '<div class="speaker"><span class="who">' +
+          avatarHtml(s.speaker_id, s.name, true) +
+          '<span class="nm">' + escapeHtml(s.name) +
           '<span class="tag">' + escapeHtml(s.speaker_id) + '</span>' +
-          '<span class="tag">参考音 ' + (s.reference_count || 1) + ' 条</span></span>' +
+          '<span class="tag">参考音 ' + (s.reference_count || 1) + ' 条</span></span></span>' +
           '<button class="danger" data-del="' + escapeHtml(s.speaker_id) + '">删除</button></div>'
         ).join("");
     $("ask-speaker").innerHTML = r.speakers.map(s =>
@@ -328,12 +603,15 @@ async function loadGuests() {
     $("guests").innerHTML = r.count === 0
       ? '<span class="hint">暂无待认领访客。</span>'
       : r.guests.map(g =>
-          '<div class="speaker"><span>' + escapeHtml(g.guest_id) +
-          '<span class="tag">' + g.utterance_count + ' 句暂存</span>' +
+          '<div class="speaker"><span class="who">' +
+          avatarHtml(g.guest_id, "访", true) +
+          '<span class="nm">' + escapeHtml(g.guest_id) +
+          '<span class="tag warn">' + g.utterance_count + ' 句暂存</span>' +
           '<div class="hint">' + (g.utterances || []).map(u =>
-            escapeHtml(u.text)).join(" / ") + '</div></span>' +
-          '<span><button data-claim="' + escapeHtml(g.guest_id) +
-          '">认领</button> <button class="danger" data-guest-del="' +
+            escapeHtml(u.text)).join(" / ") + '</div></span></span>' +
+          '<span class="acts"><button class="small" data-claim="' +
+          escapeHtml(g.guest_id) + '">认领</button>' +
+          '<button class="danger" data-guest-del="' +
           escapeHtml(g.guest_id) + '">删除</button></span></div>'
         ).join("");
     document.querySelectorAll("[data-claim]").forEach(btn =>
@@ -348,9 +626,11 @@ async function loadGuests() {
             { method: "POST", headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ speaker_id: sid, name: name,
                                      write_memory: write }) });
+          const mem = r.memory || {};
           setStatus("guest-status", "已认领为 " + r.speaker_id +
-            (r.memory ? "，写入记忆 " + r.memory.written + " 条" : ""), "ok");
-          loadGuests(); loadSpeakers();
+            (r.memory ? "，记忆入队 " + (mem.queued || 0) +
+                        " 条 / 已写入 " + (mem.written || 0) + " 条" : ""), "ok");
+          loadGuests(); loadSpeakers(); loadQueue();
         } catch (e) { setStatus("guest-status", "认领失败：" + e.message, "bad"); }
       });
     document.querySelectorAll("[data-guest-del]").forEach(btn =>
@@ -365,26 +645,152 @@ async function loadGuests() {
   }
 }
 $("refresh-guests").onclick = loadGuests;
-function escapeHtml(s) {
-  return String(s ?? "").replace(/[&<>"']/g,
-    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
 
-/* ---------- 识别 ---------- */
-function trackHtml(tr) {
-  const who = tr.speaker_id ? escapeHtml(tr.name || tr.speaker_id) : "未知说话人（访客）";
+/* ---------- 写入队列面板（轮询） ---------- */
+const QSTATUS = { pending: ["待写入", "warn"], processing: ["抽取中", "info"],
+                  done: ["已完成", "ok"], dead: ["失败", "bad"] };
+async function loadQueue() {
+  try {
+    const r = await api("/api/write_queue?limit=8");
+    $("q-pending").textContent = r.pending ?? 0;
+    $("q-processing").textContent = r.processing ?? 0;
+    $("q-done").textContent = r.done ?? 0;
+    $("q-dead").textContent = r.dead ?? 0;
+    $("q-worker").textContent = r.worker_running
+      ? "后台 worker 运行中：记忆先毫秒落盘本地队列，再批量抽取进 EverOS；刚说的话可先从本地缓存回答。"
+      : "后台 worker 未运行（同步模式或未配置 EverOS）：队列内容会在 worker 启动后消化。";
+    $("q-recent").innerHTML = (r.recent || []).map(row => {
+      const [label, cls] = QSTATUS[row.status] || [row.status, ""];
+      const when = row.created_at
+        ? new Date(row.created_at * 1000).toLocaleTimeString("zh-CN",
+            { hour12: false }) : "";
+      return '<div class="qrow"><span class="tag ' + cls + '">' + label +
+        '</span><span class="txt"><b>' +
+        escapeHtml(speakerNames[row.speaker_id] || row.speaker_id) +
+        "</b> " + escapeHtml(row.text || "") +
+        (row.retries ? "（重试 " + row.retries + " 次）" : "") +
+        (row.status === "dead" && row.last_error
+          ? " · " + escapeHtml(row.last_error) : "") +
+        '</span><span class="when">' + when + "</span></div>";
+    }).join("") || '<div class="hint">队列为空，还没有写入记录。</div>';
+  } catch (e) {
+    $("q-worker").textContent = "队列状态加载失败：" + e.message;
+  }
+}
+$("refresh-queue").onclick = loadQueue;
+setInterval(() => { if (!document.hidden) loadQueue(); }, 5000);
+
+/* ---------- 识别结果：路径步骤条 + 候选排行 + 说话人卡片 ---------- */
+const PATH_LABEL = {
+  single: "单人直认", probe: "探针拆轨", multi: "多人拆轨",
+  visitor: "访客", single_degraded: "单人降级",
+  probe_degraded: "探针降级",
+};
+function pathStepsHtml(seg) {
+  const path = seg.path || "";
+  const degraded = !!seg.degraded || path.endsWith("_degraded");
+  const visitor = path === "visitor";
+  const split = path === "probe" || path === "multi" ||
+                path === "probe_degraded";
+  const steps = [
+    { cap: "音频输入<br>" + (seg.duration_s ?? "?") + "s", state: "done" },
+    { cap: "声纹打分<br>最高 " + fmtScore(seg.top_score), state: "done" },
+    { cap: "路径判定<br>" + (PATH_LABEL[path] || path || "未知"),
+      state: degraded || visitor ? "alert" : "done" },
+    { cap: split ? "逐人隔离验证" : visitor ? "未注册·暂存访客" : "无需拆轨",
+      state: degraded ? "alert" : "done" },
+    { cap: seg.memory_eligible ? "可入长期记忆" : "不入记忆（见原因）",
+      state: seg.memory_eligible ? "done" : "alert" },
+  ];
+  return '<div class="steps">' + steps.map((s, i) =>
+    '<div class="step-item ' + s.state + '"><div class="ball">' +
+    (s.state === "alert" ? "!" : "✓") + '</div><div class="cap">' +
+    s.cap + "</div></div>").join("") + "</div>";
+}
+function candidateRankHtml(seg) {
+  const scores = seg.raw_scores || {};
+  const entries = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return "";
+  const probes = new Set(seg.probe_candidates || []);
+  const gate = seg.probe_gate;
+  const rows = entries.slice(0, 8).map(([id, score], i) => {
+    const name = speakerNames[id] || id;
+    const marks = (i === 0 ? '<span class="tag info">占优</span>' : "") +
+      (probes.has(id) ? '<span class="tag violet">探针候选</span>' : "");
+    return '<div class="bar-row"><span class="nm"><b>' + escapeHtml(name) +
+      "</b>" + marks + "</span>" +
+      scoreBar(score, i === 0 ? scoreClass(score) : "muted", gate) +
+      '<span class="bar-val">' + fmtScore(score) + "</span></div>";
+  }).join("");
+  return '<div class="rank-title">候选声纹分排行（原始混音打分' +
+    (gate != null ? "，黄线为探针门控 " + gate : "") +
+    "；第二名高可能是撞脸，人数以残差证据为准" +
+    (seg.residual_ratio != null
+      ? "，本段残差比 " + seg.residual_ratio : "") + "）</div>" + rows;
+}
+function memoryBadge(tr, seg) {
+  if (tr.memory_queued) return '<span class="tag ok">已入写入队列</span>';
+  if (tr.memory_written) return '<span class="tag ok">已写入记忆</span>';
+  if (tr.memory_eligible) return '<span class="tag ok">可入记忆</span>';
+  if (seg.degraded_reason === "unregistered_voice")
+    return '<span class="tag bad">污染拦截·不入记忆</span>';
+  if (tr.visitor || !tr.speaker_id)
+    return '<span class="tag warn">访客·不入记忆</span>';
+  if (seg.short_utterance)
+    return '<span class="tag warn">短于3秒·不入记忆</span>';
+  if (seg.degraded || tr.degraded)
+    return '<span class="tag warn">降级·不入记忆</span>';
+  return '<span class="tag warn">不入记忆</span>';
+}
+function trackHtml(tr, seg) {
+  seg = seg || {};
+  const who = tr.speaker_id
+    ? escapeHtml(tr.name || speakerNames[tr.speaker_id] || tr.speaker_id)
+    : "未知说话人（访客）";
   const tags = [
-    tr.verified ? '<span class="tag ok">已验证</span>' : '<span class="tag warn">未验证</span>',
-    tr.memory_eligible ? '<span class="tag ok">可入记忆</span>'
-                       : '<span class="tag warn">不入记忆</span>',
-    tr.degraded ? '<span class="tag warn">降级</span>' : "",
-    tr.memory_written ? '<span class="tag ok">已写入记忆</span>' : "",
+    tr.verified ? '<span class="tag ok">声纹已验证</span>'
+                : '<span class="tag warn">未验证</span>',
+    memoryBadge(tr, seg),
+    tr.guest_id ? '<span class="tag violet">已暂存访客 ' +
+                  escapeHtml(tr.guest_id) + "</span>" : "",
   ].join("");
-  return '<div class="track"><span class="who">' + who + "</span>" + tags +
+  let reason = "";
+  if (!tr.memory_eligible && seg.degraded_reason === "unregistered_voice") {
+    reason = '<div class="reason bad">疑似未注册人声混入本段，已拦截写入' +
+      "个人记忆（文本仍展示）。全员注册可避免此类拦截。" +
+      ((seg.degrade_reasons || []).length
+        ? "<br>" + seg.degrade_reasons.map(escapeHtml).join("；") : "") +
+      "</div>";
+  } else if (!tr.memory_eligible && (seg.degrade_reasons || []).length &&
+             (seg.degraded || tr.visitor)) {
+    reason = '<div class="reason">' +
+      seg.degrade_reasons.map(escapeHtml).join("；") + "</div>";
+  } else if (!tr.memory_eligible && seg.short_utterance) {
+    reason = '<div class="reason">片段短于 3 秒，声纹证据不足，不写入长期记忆。</div>';
+  }
+  return '<div class="track">' + avatarHtml(tr.speaker_id, tr.name || who) +
+    '<div class="body"><span class="who">' + who + "</span>" + tags +
     '<div class="text">' + escapeHtml(tr.text || "（无转写）") + "</div>" +
-    '<div class="meta">声纹分 ' + tr.self_score + " · margin " + tr.margin +
-    (tr.deduped_segments ? " · 已去重：" + escapeHtml(tr.deduped_segments.join("、")) : "") +
-    "</div></div>";
+    '<div class="score-line"><span>声纹分</span>' +
+    scoreBar(tr.self_score, scoreClass(tr.self_score), 0.55) +
+    '<span class="bar-val">' + fmtScore(tr.self_score) + "</span></div>" +
+    '<div class="meta">margin ' + fmtScore(tr.margin) +
+    "（与第二名的分差；黄线为单人接受线 0.55）" +
+    (tr.deduped_segments
+      ? " · ASR 已去重：" + escapeHtml(tr.deduped_segments.join("、")) : "") +
+    (tr.memory_error ? ' · <span class="bad">写入失败：' +
+      escapeHtml(tr.memory_error) + "</span>" : "") +
+    "</div>" + reason + "</div></div>";
+}
+function segmentHtml(seg) {
+  return '<div class="segment"><div class="segment-head"><span>' +
+    seg.start_s + "s–" + seg.end_s + "s · 路径 <b>" +
+    escapeHtml(PATH_LABEL[seg.path] || seg.path || "") + "</b>" +
+    (seg.degraded ? '<span class="tag warn">降级</span>' : "") +
+    '</span><span>耗时 ' + (seg.elapsed_s ?? "?") + "s" +
+    (seg.rtf != null ? " · RTF " + seg.rtf : "") + "</span></div>" +
+    pathStepsHtml(seg) + candidateRankHtml(seg) +
+    (seg.tracks || []).map(tr => trackHtml(tr, seg)).join("") + "</div>";
 }
 async function doUtterance(blob, long) {
   preview("utt-audio", blob);
@@ -400,14 +806,23 @@ async function doUtterance(blob, long) {
     const r = await api(long ? "/api/process_long" : "/api/utterance",
                         { method: "POST", body: form });
     const segments = long ? r.segments : [r];
-    $("result").innerHTML = segments.map(seg =>
-      '<div class="hint">' + seg.start_s + "s–" + seg.end_s + "s · 路径 " + seg.path +
-      (seg.degraded ? " · 降级：" + escapeHtml((seg.degrade_reasons || []).join("；")) : "") +
-      "</div>" + seg.tracks.map(trackHtml).join("")).join("");
+    $("result").innerHTML = segments.map(segmentHtml).join("");
     const mem = r.memory || (segments[0] && segments[0].memory);
-    setStatus("utt-status", "完成，耗时 " + (r.elapsed_s ?? segments[0].elapsed_s) + "s" +
-      (mem ? (mem.enabled ? "；记忆已写入 " + mem.written + " 条，跳过 " + mem.skipped + " 条"
-                           : "；记忆未启用（服务端未配置 EVEROS_API_KEY）") : ""), "ok");
+    let memText = "";
+    if (mem) {
+      memText = !mem.enabled
+        ? "；记忆未启用（服务端未配置 EVEROS_API_KEY）"
+        : mem.mode === "async"
+          ? "；已入写入队列 " + (mem.queued || 0) + " 条" +
+            (mem.deduped ? "（去重 " + mem.deduped + " 条）" : "") +
+            "，跳过 " + (mem.skipped || 0) + " 条，后台抽取中"
+          : "；记忆已写入 " + (mem.written || 0) + " 条，跳过 " +
+            (mem.skipped || 0) + " 条";
+    }
+    setStatus("utt-status", "完成，耗时 " +
+      (r.elapsed_s ?? segments[0].elapsed_s) + "s" + memText, "ok");
+    if (mem && mem.enabled) loadQueue();
+    loadGuests();
   } catch (e) { setStatus("utt-status", "识别失败：" + e.message, "bad"); }
 }
 $("utt-rec").onclick = () => toggleRecord($("utt-rec"),
@@ -417,7 +832,6 @@ $("utt-file-btn").onclick = () => $("utt-file").click();
 $("utt-file").onchange = e => { if (e.target.files[0]) doUtterance(e.target.files[0], false); };
 $("long-file-btn").onclick = () => $("long-file").click();
 $("long-file").onchange = e => { if (e.target.files[0]) doUtterance(e.target.files[0], true); };
-
 
 /* ---------- Remember / Ask 模式切换 ---------- */
 function setMode(ask) {
@@ -464,11 +878,33 @@ function followUpPrevious(speakerId, question) {
   const short = (question || "").replace(/\s/g, "").length <= 12;
   return within && samePerson && short ? lastAsk.question : null;
 }
+const ANSWER_SOURCE = {
+  llm: ["LLM 综合", "info"], summary: ["记忆摘要拼接", "violet"],
+  gated: ["门控拒答", "warn"], none: ["无命中", "warn"],
+};
+function evidenceHtml(e, i, gateLine) {
+  const isLocal = e.source === "local_cache";
+  const srcTag = isLocal
+    ? '<span class="tag violet">本地缓存·刚说未抽取</span>'
+    : '<span class="tag info">EverOS 长期记忆</span>';
+  const scoreLine = e.score != null
+    ? '<div class="score-line"><span>相关度</span>' +
+      scoreBar(e.score, e.score >= (gateLine ?? 0.15) ? "ok" : "warn",
+               isLocal ? null : gateLine) +
+      '<span class="bar-val">' + fmtScore(e.score) + "</span></div>"
+    : "";
+  return '<div class="evidence-item"><div class="txt">' + (i + 1) + ". " +
+    escapeHtml(e.text) + srcTag + "</div>" + scoreLine + "</div>";
+}
 function renderAsk(r) {
   if (r.refused) {
-    $("ask-result").innerHTML = '<div class="answer" style="border-color:var(--warn)">' +
-      "未识别为已注册说话人，不检索个人记忆。</div>";
+    const rec = r.recognition || {};
+    $("ask-result").innerHTML =
+      '<div class="answer-card refused"><div class="q">声纹未识别为已注册说话人</div>' +
+      '<div class="a">不检索个人记忆。访客内容会暂存，可在上方认领后绑定身份。</div>' +
+      (rec.tracks || []).map(tr => trackHtml(tr, rec)).join("") + "</div>";
     setStatus("ask-status", r.reason || "已拒答", "warn");
+    loadGuests();
     return;
   }
   if (!r.enabled) {
@@ -476,19 +912,40 @@ function renderAsk(r) {
     setStatus("ask-status", r.reason || "记忆问答未启用", "warn");
     return;
   }
+  const gate = r.evidence_gate || {};
+  const [srcLabel, srcCls] = ANSWER_SOURCE[r.answer_source] ||
+    [r.answer_source || "未知来源", ""];
+  const gated = r.answer_source === "gated";
   const ev = (r.evidence || []).map((e, i) =>
-    (i + 1) + ". " + escapeHtml(e.text) +
-    (e.score != null ? "（相关度 " + e.score + "）" : "")).join("<br>");
+    evidenceHtml(e, i, gate.min_score)).join("");
   $("ask-result").innerHTML =
-    '<div class="hint">' + escapeHtml(r.name || r.speaker_id) + " 问：" +
+    '<div class="answer-card' + (gated ? " refused" : "") + '">' +
+    '<div class="row" style="align-items:center">' +
+    avatarHtml(r.speaker_id, r.name, true) +
+    '<span class="q"><b>' + escapeHtml(r.name || r.speaker_id) + "</b> 问：" +
     escapeHtml(r.question) +
-    (r.previous_question ? "（追问，上一句：" + escapeHtml(r.previous_question) + "）" : "") +
-    " · 答案来源 " + escapeHtml(r.answer_source || "") + "</div>" +
-    '<div class="answer">' + escapeHtml(r.answer || "") + "</div>" +
-    (ev ? '<div class="evidence">依据：<br>' + ev + "</div>" : "");
-  setStatus("ask-status", "完成", "ok");
+    (r.previous_question
+      ? "（追问，上一句：" + escapeHtml(r.previous_question) + "）" : "") +
+    '</span><span class="tag ' + srcCls + '">' + srcLabel + "</span>" +
+    (r.local_cache_used
+      ? '<span class="tag violet">本地缓存 ' + r.local_cache_used + " 条</span>"
+      : "") + "</div>" +
+    '<div class="a">' + escapeHtml(r.answer || "") + "</div>" +
+    (gated
+      ? '<div class="reason">依据相关度最高 ' + fmtScore(gate.top_score) +
+        "，低于门控线 " + (gate.min_score ?? "–") +
+        "，直接拒答、不调用 LLM 编造。</div>"
+      : "") +
+    (ev ? '<div class="rank-title">依据（黄线为门控线 ' +
+      (gate.min_score ?? "–") + "）</div>" + ev : "") +
+    (r.search_error
+      ? '<div class="reason">EverOS 检索失败（' + escapeHtml(r.search_error) +
+        "），以上由本地缓存回答。</div>" : "") +
+    "</div>";
+  setStatus("ask-status", gated ? "已门控拒答（无足够依据）" : "完成",
+            gated ? "warn" : "ok");
   lastAsk = { speaker_id: r.speaker_id, question: r.question, at: Date.now() };
-  speak(r.answer);
+  if (!gated) speak(r.answer);
 }
 async function doAskAudio(blob) {
   stopSpeaking();  // 开口提问即打断朗读
@@ -562,15 +1019,37 @@ $("handoff-download").onclick = () => {
   URL.revokeObjectURL(a.href);
 };
 
-/* ---------- 健康检查 ---------- */
-api("/health").then(h => {
-  $("health").textContent = "服务正常 · 已注册 " + h.registered_speakers + " 人 · " +
-    (h.auth_enabled ? "鉴权已开启" : "未开启鉴权（仅限本机）") + " · " +
-    (h.everos_write_configured ? "EverOS 记忆已配置" : "EverOS 记忆未配置") + " · " +
-    (h.reply_llm_configured ? "LLM 综合回复已配置" : "回复为摘要拼接");
-}).catch(e => { $("health").textContent = "服务连接失败：" + e.message; });
+/* ---------- 健康检查：状态徽章 ---------- */
+function pill(on, label) {
+  return '<span class="pill ' + (on ? "on" : "off") +
+    '"><span class="led"></span>' + escapeHtml(label) + "</span>";
+}
+async function loadHealth() {
+  try {
+    const h = await api("/health");
+    const q = h.write_queue || {};
+    $("health-pills").innerHTML =
+      pill(true, "服务正常 v" + (h.version || "")) +
+      pill(h.registered_speakers > 0, "已注册 " + h.registered_speakers + " 人") +
+      pill(h.pending_guests === 0,
+           h.pending_guests ? "待认领访客 " + h.pending_guests : "无待认领访客") +
+      pill(h.everos_write_configured,
+           h.everos_write_configured ? "EverOS 记忆已配置" : "EverOS 记忆未配置") +
+      pill(h.reply_llm_configured,
+           h.reply_llm_configured ? "LLM 综合回复已配置" : "回复为摘要拼接") +
+      pill(h.auth_enabled,
+           h.auth_enabled ? "鉴权已开启" : "未开启鉴权（仅限本机）") +
+      pill((q.dead || 0) === 0,
+           "写入队列 待" + (q.pending || 0) + "/完成" + (q.done || 0) +
+           ((q.dead || 0) ? "/失败" + q.dead : ""));
+  } catch (e) {
+    $("health-pills").innerHTML = pill(false, "服务连接失败：" + e.message);
+  }
+}
+loadHealth();
 loadSpeakers();
 loadGuests();
+loadQueue();
 </script>
 </body>
 </html>

@@ -27,7 +27,14 @@ SHERPA_VOICE_TOKEN=xxxx scripts/run_service.sh   # 开鉴权
 
 服务根路径 `GET /` 返回 `web/index.html`（原生 HTML/CSS/JS，零依赖）：
 录音/上传注册、追加参考音、说话人列表/删除、录音/上传识别、长音频分段、
-write_memory 开关与 session 策略；Remember/Ask 模式切换、Ask 录音/文本提问+浏览器 TTS 朗读（Stop/Esc 打断、90 秒追问带上下文）、交接单生成与 .md 下载。页面本身公开（不含数据），`/api/*`
+write_memory 开关与 session 策略；Remember/Ask 模式切换、Ask 录音/文本提问+浏览器 TTS 朗读（Stop/Esc 打断、90 秒追问带上下文）、交接单生成与 .md 下载。
+2026-12-26 演示页升级（可信感可视化，不做 3D 粒子）：录音实时波形条
+（Web Audio analyser + 时长/音量）、说话人卡片（头像色块、声纹分数条、
+入记忆/降级/访客/污染拦截徽章与中文原因）、拆轨路径步骤条与候选声纹分
+排行（探针门控线、残差比）、写入队列状态面板（轮询
+`GET /api/write_queue`，pending/processing/done/dead + 最近记录）、
+Ask 答案卡（依据标注本地缓存/EverOS 来源、相关度条、门控拒答状态）、
+顶部健康状态徽章；深色响应式布局，全部原有功能保留。页面本身公开（不含数据），`/api/*`
 仍按 token 鉴权；页面里可填 Bearer token（存 sessionStorage）。
 麦克风录音需通过 localhost 或 https 打开（浏览器限制），录音在浏览器端
 转 16kHz WAV 后上传。
