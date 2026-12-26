@@ -1,0 +1,172 @@
+# sherpa_voice HTTP API
+
+VoxLock v2 隔离 + CAM++ 声纹 + SenseVoice ASR + Silero VAD 的本地 HTTP 服务。
+零新依赖：Python 标准库 `http.server`（venv 里没有 FastAPI；单人维护、本地
+可控、瓶颈在 CPU 推理不在 HTTP，所以不用重框架。需要 OpenAPI/流式/高并发
+时再换 FastAPI）。
+
+## 启动
+
+```bash
+cd .
+sherpa_voice/run_service.sh                 # 默认 127.0.0.1:8766
+sherpa_voice/run_service.sh --port 9000     # 改端口
+SHERPA_VOICE_TOKEN=xxxx sherpa_voice/run_service.sh   # 开鉴权
+```
+
+等价命令：`.venv/bin/python -m sherpa_voice.service`（在 `./`
+目录下）。Ctrl+C / SIGTERM 优雅停机。配置项见 `.env.example`
+（环境变量）或 `--help`（命令行参数优先）。
+
+> ⚠️ 安全：默认只绑 `127.0.0.1`。未设 `SHERPA_VOICE_TOKEN` 时**无鉴权**，
+> 只限本机使用，**不要暴露到公网/局域网**。声纹是生物特征数据，分数只做
+> 记忆路由、不是身份认证。设 token 后所有 `/api/*` 需
+> `Authorization: Bearer <token>`；`/health` 公开但不含说话人细节。
+
+## 通用约定
+
+- 音频入参（主）：`multipart/form-data`，文件字段名 `audio`。
+  备选：`application/json`，`{"audio_base64": "...", ...其他字段}`。
+- 音频格式：WAV/FLAC/OGG/MP3（libsndfile 解码），多声道自动混为单声道，
+  8000–48000Hz 自动重采样到 16kHz。**推荐直接传 16kHz 单声道 WAV**，
+  重采样是窗函数 sinc 低通+线性插值，质量不如原生 16k。
+- 上限：register/quality/utterance 请求体 ≤10MB、process_long ≤50MB；
+  时长 register ≤60s、utterance ≤30s（更长用 process_long）、
+  process_long ≤600s。超限 413。
+- 并发：推理默认 1 个在跑 + 4 个排队（1.5 核 VM，编排内部已做轨并行）；
+  队列满返回 429；排队+执行超过 120s 返回 504（任务无法安全杀掉，会在
+  后台跑完并继续占用名额）。
+- 错误格式统一：`{"error": {"code": "...", "message": "...", "details": {...}},
+  "request_id": "..."}`。响应头带 `X-Request-Id`。日志只记方法/路径/状态/
+  耗时，不记音频和声纹向量。
+- `memory_eligible=false` 的段（访客/降级/短指令）不要写入长期记忆。
+
+## 接口
+
+### GET /health
+
+```bash
+curl http://127.0.0.1:8766/health
+```
+```json
+{"status":"ok","version":"0.3.0","models_ready":true,
+ "model_load_times_s":{"campplus_s":0.5,"sensevoice_s":1.9},
+ "models":{"voiceprint":"CAM++ zh-en advanced","asr":"SenseVoiceSmall int8",
+           "isolation":"VoxLock v2 (sherpa export)","vad":"Silero"},
+ "registered_speakers":4,"parallel_workers":2,"auth_enabled":false,
+ "uptime_s":12.3}
+```
+
+### POST /api/register
+
+字段：`speaker_id`（必填，1–64 位字母/数字/._-）、`name`（可选，默认=id）、
+`sex`（可选 male/female/other/unknown）、`overwrite`（可选 true 覆盖已有）、
+`audio`（注册音频，建议 ≥5s 干净语音）。
+
+质量门不合格 → **422**，`error.details.quality.rejects` 给原因和重录建议，
+不注册。已存在且未 overwrite → 409。成功 201（覆盖 200），参考音存到
+`data/references/<speaker_id>.wav`，注册表持久化到 registry JSON。
+
+```bash
+curl -X POST http://127.0.0.1:8766/api/register \
+  -F speaker_id=zhangsan -F name=张三 -F sex=male \
+  -F audio=@zhangsan_enroll.wav
+# 带鉴权时加：-H "Authorization: Bearer $SHERPA_VOICE_TOKEN"
+```
+
+### GET /api/speakers
+
+列出已注册说话人（id/name/sex/注册时间/质量摘要，**不返回声纹向量**）。
+
+```bash
+curl http://127.0.0.1:8766/api/speakers
+```
+
+### DELETE /api/speakers/{speaker_id}
+
+删除注册记录并淘汰隔离模型缓存；参考音若是本服务上传保存的（在
+`data/references/` 下）一并删除，指向外部路径的旧记录只删记录不删文件。
+不存在 → 404。
+
+```bash
+curl -X DELETE http://127.0.0.1:8766/api/speakers/zhangsan
+```
+
+### POST /api/utterance
+
+短音频（≤30s）单段编排：快判 → 探针/多候选隔离 → 每轨转写。
+
+```bash
+curl -X POST http://127.0.0.1:8766/api/utterance -F audio=@mix.wav
+```
+```json
+{"audio":{"format":"WAV","original_sample_rate":16000,"channels":1,
+          "duration_s":5.256,"resampled_to_16k":false},
+ "path":"probe","degraded":false,"degrade_reasons":[],
+ "memory_eligible":true,"short_utterance":false,
+ "raw_scores":{"A":0.41,"B":0.72},"top_speaker_id":"B","top_score":0.72,
+ "second_speaker_id":"A","second_score":0.41,"margin":0.31,
+ "tracks":[
+   {"speaker_id":"B","name":"B","text":"由于中国城镇化率提升将拉动住房需求",
+    "self_score":0.75,"margin":0.42,"verified":true,"visitor":false,
+    "memory_eligible":true,"degraded":false},
+   {"speaker_id":"A","name":"A","text":"通过收缩产品线来应对利润率不断滑坡的困境",
+    "self_score":0.73,"margin":0.40,"verified":true,"visitor":false,
+    "memory_eligible":true,"degraded":false}],
+ "elapsed_s":4.1,"rtf":0.78,"timings":{...}}
+```
+
+`path` 取值：`single` 单人 / `probe` 双人探针确认 / `multi` 快判失败
+逐候选隔离 / `visitor` 未注册访客（不入记忆）/ `probe_degraded`
+疑似重叠未分离、只返回占优者（不入记忆）。注册表为空 → 409。
+
+base64 备选：
+```bash
+curl -X POST http://127.0.0.1:8766/api/utterance \
+  -H 'Content-Type: application/json' \
+  -d "{\"audio_base64\": \"$(base64 -w0 mix.wav)\"}"
+```
+
+### POST /api/process_long
+
+长音频（≤600s）：Silero VAD 分段 → 逐段编排 → 带时间戳合并。
+
+```bash
+curl -X POST http://127.0.0.1:8766/api/process_long -F audio=@meeting.wav
+```
+返回 `vad_backend`、`duration_s`、`segments[]`（每段同 utterance 结构 +
+`start_s/end_s`）、`speakers{}`（按人汇总发言）、
+`recognized_speaker_ids`、`elapsed_s`。
+
+### POST /api/quality
+
+只查注册质量不注册，永远 200（音频本身非法除外）：
+`{"passed": false, "metrics": {...}, "rejects": [{"code":"noisy",
+"message":"...","advice":"..."}], "warnings": [...], "audio": {...}}`
+
+```bash
+curl -X POST http://127.0.0.1:8766/api/quality -F audio=@enroll.wav
+```
+
+## 错误码
+
+| HTTP | code | 含义 |
+|---|---|---|
+| 400 | bad_speaker_id / bad_sex / missing_audio / bad_json / bad_base64 / bad_multipart | 参数问题 |
+| 401 | unauthorized | token 缺失或错误 |
+| 404 | not_found / speaker_not_found | 路径或说话人不存在 |
+| 405 | method_not_allowed | 方法不支持 |
+| 409 | speaker_exists / no_speakers | 重复注册 / 注册表为空就识别 |
+| 413 | payload_too_large / audio_too_long | 超大小/时长上限 |
+| 415 | unsupported_audio / unsupported_sample_rate / unsupported_content_type | 格式不支持 |
+| 422 | quality_gate_rejected / empty_audio / audio_too_short / invalid_audio | 内容不合格 |
+| 429 | too_many_requests | 推理队列满 |
+| 500 | internal_error | 内部错误（细节只进服务端日志） |
+| 504 | request_timeout | 排队+执行超时 |
+
+## 能力边界（不要超卖）
+
+双人异性叠音可用；同性双人、3 人以上同时说话、强噪声不可靠，编排层
+降级标注、不入记忆。阈值校准样本只有 4 个基础说话人。EverOS 记忆层
+未接入，`memory_eligible` 是写入前门控信号。详见 README.md / PERF.md /
+CALIBRATION.md。

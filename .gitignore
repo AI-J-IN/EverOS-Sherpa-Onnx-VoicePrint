@@ -1,0 +1,29 @@
+# 模型与运行数据（不入库，见 README「模型下载」）
+models/
+data/
+*.onnx
+*.tar.bz2
+
+# 音频与注册表（含声纹向量，勿提交）
+*.wav
+*.flac
+*.mp3
+*.ogg
+registry.json
+*.jsonl
+
+# 密钥与环境
+.env
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# 测试结果输出
+EVEROS_*.json
+calibration.json
+perf.json
+regression.json

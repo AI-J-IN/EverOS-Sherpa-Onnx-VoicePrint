@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""End-to-end API smoke test against a running sherpa_voice service.
+
+Assumes a FRESH registry (visitor case needs Maya unregistered), e.g.:
+  SHERPA_VOICE_TOKEN=test-token sherpa_voice/run_service.sh --port 18766 \
+      --registry /tmp/api_registry.json --data-dir /tmp/api_data --log off
+  .venv/bin/python sherpa_voice/tests/api_smoke.py \
+      --base http://127.0.0.1:18766 --token test-token
+
+Registers A/B, then: health, quality gate reject, solo, dual mix,
+long audio, visitor, duplicate, oversize, bad format, unauthorized,
+delete. Prints one line per case with status + elapsed; exits nonzero
+on any failed expectation. Cleans up its speakers at the end.
+"""
+import argparse
+import base64
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[2]
+FAILURES = []
+
+
+def multipart(fields, file_field, filename, data):
+    boundary = "----sherpa" + uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{file_field}"; filename="{filename}"\r\n'
+                 "Content-Type: audio/wav\r\n\r\n".encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+class Client:
+    def __init__(self, base, token=None):
+        self.base, self.token = base.rstrip("/"), token
+
+    def call(self, method, path, body=None, ctype=None, auth=True):
+        req = urllib.request.Request(self.base + path, data=body,
+                                     method=method)
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        if auth and self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                return resp.status, json.loads(resp.read()), \
+                    time.perf_counter() - t0
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read()), time.perf_counter() - t0
+
+    def upload(self, path, fields, wav_path):
+        body, ctype = multipart(fields, "audio", Path(wav_path).name,
+                                Path(wav_path).read_bytes())
+        return self.call("POST", path, body, ctype)
+
+
+def check(label, cond, detail=""):
+    print(f"{'PASS' if cond else 'FAIL'} {label} {detail}")
+    if not cond:
+        FAILURES.append(label)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default="http://127.0.0.1:8766")
+    ap.add_argument("--token", default=None)
+    args = ap.parse_args()
+    c = Client(args.base, args.token)
+
+    st, r, dt = c.call("GET", "/health", auth=False)
+    check("health", st == 200 and r["models_ready"],
+          f"{st} {dt:.2f}s speakers={r.get('registered_speakers')}")
+
+    if args.token:
+        st, r, dt = c.call("GET", "/api/speakers", auth=False)
+        check("unauthorized", st == 401, f"{st} code={r['error']['code']}")
+
+    st, r, dt = c.upload("/api/quality", {},
+                         BASE / "results/factor_tests/audio/"
+                                "g3_f8_enroll_A_male_noise_snr10db.wav")
+    check("quality rejects noisy", st == 200 and not r["passed"],
+          f"{st} {dt:.2f}s rejects={[x['code'] for x in r['rejects']]}")
+
+    for sid, enroll, sex in [("apiA", "aishell/A_enroll.wav", "male"),
+                             ("apiB", "aishell/B_enroll.wav", "female")]:
+        st, r, dt = c.upload("/api/register",
+                             {"speaker_id": sid, "name": sid, "sex": sex},
+                             BASE / enroll)
+        check(f"register {sid}", st == 201 and r["registered"],
+              f"{st} {dt:.2f}s")
+
+    st, r, dt = c.upload("/api/register", {"speaker_id": "apiA"},
+                         BASE / "aishell/A_enroll.wav")
+    check("duplicate register 409", st == 409, f"{st}")
+
+    st, r, dt = c.upload(
+        "/api/register", {"speaker_id": "apiNoisy"},
+        BASE / "results/factor_tests/audio/g3_f8_enroll_A_male_noise_snr10db.wav")
+    check("register quality gate 422", st == 422
+          and r["error"]["code"] == "quality_gate_rejected", f"{st}")
+
+    st, r, dt = c.call("GET", "/api/speakers")
+    ids = [s["speaker_id"] for s in r["speakers"]]
+    check("list speakers", st == 200 and ids == ["apiA", "apiB"]
+          and all("embedding" not in s for s in r["speakers"]),
+          f"{st} {ids}")
+
+    st, r, dt = c.upload("/api/utterance", {}, BASE / "aishell/A_test.wav")
+    tr = r["tracks"][0] if r.get("tracks") else {}
+    check("solo utterance", st == 200 and r["path"] == "single"
+          and tr.get("speaker_id") == "apiA" and r["memory_eligible"],
+          f"{st} {dt:.2f}s path={r.get('path')} text={tr.get('text')}")
+
+    st, r, dt = c.upload("/api/utterance", {}, BASE / "aishell/mix_AB_0dB.wav")
+    got = sorted(t["speaker_id"] for t in r.get("tracks", []))
+    check("dual mix utterance", st == 200 and got == ["apiA", "apiB"],
+          f"{st} {dt:.2f}s path={r.get('path')} tracks={got} "
+          f"rtf={r.get('rtf')}")
+
+    # base64 JSON variant
+    payload = json.dumps({"audio_base64": base64.b64encode(
+        (BASE / "aishell/B_test.wav").read_bytes()).decode()}).encode()
+    st, r, dt = c.call("POST", "/api/utterance", payload, "application/json")
+    tr = r["tracks"][0] if r.get("tracks") else {}
+    check("base64 utterance", st == 200 and tr.get("speaker_id") == "apiB",
+          f"{st} {dt:.2f}s text={tr.get('text')}")
+
+    st, r, dt = c.upload("/api/utterance", {},
+                         BASE / "demo_wav/voxlock-v1-room-maya.wav")
+    check("visitor", st == 200 and r["path"] == "visitor"
+          and not r["memory_eligible"],
+          f"{st} {dt:.2f}s raw={r.get('raw_scores')}")
+
+    st, r, dt = c.upload("/api/process_long", {},
+                         BASE / "results/four_person/audio/mix4_staggered.wav")
+    check("process_long staggered", st == 200 and len(r["segments"]) >= 2,
+          f"{st} {dt:.2f}s vad={r.get('vad_backend')} "
+          f"recognized={r.get('recognized_speaker_ids')} "
+          f"segments={len(r.get('segments', []))}")
+
+    body, ctype = multipart({}, "audio", "big.wav", b"\0" * 11_000_000)
+    st, r, dt = c.call("POST", "/api/utterance", body, ctype)
+    check("oversize 413", st == 413, f"{st} code={r['error']['code']}")
+
+    body, ctype = multipart({}, "audio", "junk.wav", b"not audio at all")
+    st, r, dt = c.call("POST", "/api/utterance", body, ctype)
+    check("bad format 415", st == 415, f"{st} code={r['error']['code']}")
+
+    for sid in ("apiA", "apiB"):
+        st, r, dt = c.call("DELETE", f"/api/speakers/{sid}")
+        check(f"delete {sid}", st == 200 and r["deleted"],
+              f"{st} ref_removed={r.get('reference_file_removed')}")
+    st, r, dt = c.call("DELETE", "/api/speakers/apiA")
+    check("delete missing 404", st == 404, f"{st}")
+
+    print("FAILURES:", FAILURES or "none")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

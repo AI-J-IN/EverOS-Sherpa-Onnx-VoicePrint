@@ -1,0 +1,4 @@
+# 实测环境：Python 3.12.3，CPU 推理（ONNX Runtime 随 sherpa-onnx 分发）
+sherpa-onnx==2.0.4
+numpy==2.5.5
+soundfile==0.14.0

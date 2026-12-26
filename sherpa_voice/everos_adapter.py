@@ -1,0 +1,174 @@
+"""EverOS Cloud 记忆适配层（零依赖标准库）。
+
+把 sherpa_voice 编排结果按 memory_eligible 门控写入 EverOS，
+并提供按人检索。API 契约核对自 docs.evermind.ai（2026-12-26）：
+- base https://api.evermind.ai，Bearer 鉴权
+- POST /api/v2/memory/add：session_id + messages[]（sender_id/role/
+  timestamp 毫秒/content 裸 HTTP 全必填）；async_mode=false 同步写
+- POST /api/v2/memory/flush：session_id，强制抽取
+- POST /api/v2/memory/search：query + 恰好 user_id/agent_id 之一，
+  method keyword/vector/hybrid/agentic，top_k
+- POST /api/v2/memory/get：memory_type + user_id/agent_id
+
+key 只从环境变量 EVEROS_API_KEY 读，不记录、不进日志。
+base URL 可用 EVEROS_BASE_URL 覆盖（自托管时指向本地服务）。
+
+注意 EverOS 多人语义：同一 session_id 多 sender 是共享 episode，
+参与者都能检索到。要按人隔离记忆，应 per-user session（每人一个
+session_id），本适配层不替调用方决定，session_id 由调用方传入。
+"""
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_BASE_URL = "https://api.evermind.ai"
+SEARCH_METHODS = ("keyword", "vector", "hybrid", "agentic")
+
+
+class EverOSError(RuntimeError):
+    """EverOS 调用失败。message 不含 key。"""
+
+    def __init__(self, message, status=None, body=None):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+class EverOSAdapter:
+    def __init__(self, base_url=None, timeout=60, transport=None):
+        """
+        transport: 可选注入的 callable(method, url, headers, body_dict,
+        timeout) -> (status, response_dict)，仅供测试 mock；
+        默认走 urllib 真实 HTTP。
+        """
+        self.api_key = os.environ.get("EVEROS_API_KEY", "").strip()
+        if not self.api_key and transport is None:
+            raise EverOSError("EVEROS_API_KEY 环境变量未设置")
+        self.base_url = (base_url or os.environ.get(
+            "EVEROS_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
+        self.timeout = timeout
+        self._transport = transport
+
+    # ---------- 底层 ----------
+    def _post(self, path, payload):
+        url = self.base_url + path
+        headers = {
+            "Authorization": "Bearer " + self.api_key,
+            "Content-Type": "application/json",
+        }
+        started = time.time()
+        if self._transport is not None:
+            status, resp = self._transport(
+                "POST", url, headers, payload, self.timeout)
+        else:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"),
+                headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    status = r.status
+                    raw = r.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                status = e.code
+                raw = e.read().decode("utf-8", "replace")
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                raise EverOSError(
+                    f"EverOS 请求失败（网络/超时）: {type(e).__name__}: {e}"
+                ) from e
+            try:
+                resp = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                resp = {"raw": raw[:1000]}
+        elapsed = time.time() - started
+        if status >= 400:
+            raise EverOSError(
+                f"EverOS {path} 返回 HTTP {status}",
+                status=status, body=str(resp)[:1000])
+        return {"status": status, "elapsed_s": round(elapsed, 3),
+                "data": resp.get("data", resp) if isinstance(resp, dict)
+                else resp,
+                "request_id": resp.get("request_id")
+                if isinstance(resp, dict) else None}
+
+    # ---------- 业务 ----------
+    def write_utterance(self, speaker_id, text, memory_eligible,
+                        session_id, sender_name=None, timestamp_ms=None,
+                        async_mode=False):
+        """写一条拆轨转写。memory_eligible=False 时不发请求。
+
+        返回 {written, reason, elapsed_s, data}。
+        """
+        if not memory_eligible:
+            return {"written": False, "reason": "memory_eligible=false",
+                    "elapsed_s": 0.0, "data": None}
+        if not text or not text.strip():
+            return {"written": False, "reason": "empty_text",
+                    "elapsed_s": 0.0, "data": None}
+        message = {
+            "sender_id": speaker_id,
+            "role": "user",
+            "timestamp": timestamp_ms or int(time.time() * 1000),
+            "content": text,
+        }
+        if sender_name:
+            message["sender_name"] = sender_name
+        result = self._post("/api/v2/memory/add", {
+            "session_id": session_id,
+            "messages": [message],
+            "async_mode": async_mode,
+        })
+        return {"written": True, "reason": None,
+                "elapsed_s": result["elapsed_s"], "data": result["data"]}
+
+    def flush(self, session_id):
+        """强制抽取该 session 的缓冲消息（会话结束时调用）。"""
+        return self._post("/api/v2/memory/flush",
+                          {"session_id": session_id})
+
+    def search_memory(self, user_id, query, method="hybrid", top_k=5,
+                      include_profile=False):
+        if method not in SEARCH_METHODS:
+            raise ValueError(f"method 必须是 {SEARCH_METHODS} 之一")
+        payload = {"query": query, "user_id": user_id,
+                   "method": method, "top_k": top_k}
+        if include_profile:
+            payload["include_profile"] = True
+        return self._post("/api/v2/memory/search", payload)
+
+    def get_memories(self, user_id, memory_type="episode", page=1,
+                     page_size=20):
+        return self._post("/api/v2/memory/get", {
+            "memory_type": memory_type, "user_id": user_id,
+            "page": page, "page_size": page_size})
+
+
+def episode_texts(search_result):
+    """从 search 返回里抽可读文本（episode/summary/atomic_facts/profile）。
+
+    容忍 data 直接是 dict 或嵌套结构；抽不到返回空列表。
+    """
+    data = search_result.get("data") or {}
+    texts = []
+
+    def collect(obj):
+        if isinstance(obj, dict):
+            for k in ("episode", "summary", "subject", "content"):
+                v = obj.get(k)
+                if isinstance(v, str) and v:
+                    texts.append(v)
+            for v in obj.values():
+                collect(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                collect(v)
+
+    collect(data)
+    # 去重保序
+    seen, out = set(), []
+    for t in texts:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
