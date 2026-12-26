@@ -793,6 +793,146 @@ class Orchestrator:
                 dtype=np.float32)
         return chunks, diar
 
+    def _interior_support(self, samples, sr, name):
+        """Max raw window score for `name` over interior 1s windows
+        (edges excluded). True second speakers keep support away from
+        segment edges; boundary-tail / extraction fakes do not.
+        See Config.boundary_* for measured separation."""
+        cfg = self.cfg
+        win = int(cfg.boundary_support_window_s * sr)
+        hop = int(cfg.boundary_support_hop_s * sr)
+        edge = int(cfg.boundary_edge_window_s * sr)
+        if len(samples) < win + 2 * edge:
+            return None
+        seg_rms = float(np.sqrt(np.mean(
+            np.asarray(samples, dtype=np.float64) ** 2))) or 1e-9
+        best = None
+        for st in range(edge, len(samples) - win - edge + 1, hop):
+            w = samples[st:st + win]
+            if float(np.sqrt(np.mean(w.astype(np.float64) ** 2))) \
+                    < 0.3 * seg_rms:
+                continue
+            scores, _, _ = self._scores(w)
+            best = scores[name] if best is None else max(best, scores[name])
+        return best
+
+    def _boundary_guard(self, chunks, results, sr):
+        """Process_long boundary-tail guard (Config.boundary_*):
+        (1) non-dominant verified tracks without interior window
+        support are extraction/boundary fakes -> suspect, never
+        eligible, excluded from timeline/recognized;
+        (2) eligible single-speaker segments whose edge window tops a
+        different speaker (facing a different-speaker neighbour) are
+        edge-trimmed and reprocessed, or degraded if the rerun is not
+        a clean single of the same speaker."""
+        cfg = self.cfg
+        if not cfg.boundary_guard_enabled:
+            return results
+        for idx, (chunk, r) in enumerate(zip(chunks, results)):
+            samples = chunk["samples"]
+            verified = [sp for sp in r["speakers"]
+                        if sp["speaker"] and sp["verified"]]
+            if len(verified) >= 2:
+                dominant = r["top"] if any(
+                    sp["speaker"] == r["top"] for sp in verified) \
+                    else max(verified, key=lambda s: s["self_score"])["speaker"]
+                for sp in verified:
+                    if sp["speaker"] == dominant:
+                        continue
+                    support = self._interior_support(
+                        samples, sr, sp["speaker"])
+                    if support is None:
+                        continue
+                    sp["boundary_support"] = support
+                    if support < cfg.boundary_support_min:
+                        sp["boundary_suspect"] = True
+                        sp["memory_eligible"] = False
+                        r["degraded"] = True
+                        r.setdefault("degraded_reason", "boundary_tail")
+                        r["degrade_reasons"].append(
+                            f"{sp['speaker']} 轨内部窗口声纹支持 {support} "
+                            f"低于 {cfg.boundary_support_min}，疑似段边界尾音/"
+                            "抽取假轨，不入记忆")
+                continue
+            if not (r["memory_eligible"] and len(verified) == 1
+                    and len(r["speakers"]) == 1):
+                continue
+            speaker = verified[0]["speaker"]
+
+            def neighbour_differs(other_idx):
+                if not 0 <= other_idx < len(results):
+                    return False
+                oc, orr = chunks[other_idx], results[other_idx]
+                if (chunk.get("cluster") is not None
+                        and oc.get("cluster") is not None):
+                    return oc["cluster"] != chunk["cluster"]
+                # dominant speaker differs (a neighbour segment may
+                # carry a suspect fake track of this speaker; that
+                # must not suppress the edge check)
+                return orr["top"] != speaker
+
+            seg_rms = float(np.sqrt(np.mean(
+                np.asarray(samples, dtype=np.float64) ** 2))) or 1e-9
+            win = int(cfg.boundary_edge_window_s * sr)
+            suspect = {}
+            for side, other_idx, edge_audio in (
+                    ("head", idx - 1, samples[:win]),
+                    ("tail", idx + 1, samples[-win:])):
+                if len(edge_audio) < win or not neighbour_differs(other_idx):
+                    continue
+                other = chunks[other_idx]
+                gap = (chunk["start_s"] - other["end_s"] if side == "head"
+                       else other["start_s"] - chunk["end_s"])
+                if gap > cfg.boundary_adjacent_gap_s:
+                    continue
+                if float(np.sqrt(np.mean(
+                        edge_audio.astype(np.float64) ** 2))) < 0.3 * seg_rms:
+                    continue
+                scores, ranked, _ = self._scores(edge_audio)
+                top, top_score = ranked[0]
+                neighbour_speakers = [sp["speaker"] for sp in
+                                      results[other_idx]["speakers"]
+                                      if sp["speaker"] and sp["verified"]]
+                top_min = (cfg.boundary_edge_top_min
+                           if top in neighbour_speakers
+                           else cfg.boundary_edge_top_min_unmatched)
+                if (top != speaker
+                        and top_score >= top_min
+                        and top_score - scores[speaker]
+                        >= cfg.boundary_edge_margin_min):
+                    suspect[side] = {"edge_top": top,
+                                     "edge_top_score": top_score,
+                                     "speaker_score": scores[speaker]}
+            if not suspect:
+                continue
+            trim = int(cfg.boundary_trim_s * sr)
+            lo = trim if "head" in suspect else 0
+            hi = len(samples) - trim if "tail" in suspect else len(samples)
+            rerun = None
+            if hi - lo >= int(1.0 * sr):
+                rerun = self.process_segment(
+                    samples[lo:hi], sr,
+                    start_s=chunk["start_s"] + lo / sr)
+            if (rerun is not None and len(rerun["speakers"]) == 1
+                    and rerun["speakers"][0]["speaker"] == speaker
+                    and rerun["speakers"][0]["verified"]):
+                keep = {k: r[k] for k in
+                        ("cluster", "overlap", "guest_label") if k in r}
+                rerun.update(keep)
+                rerun["boundary_trimmed"] = {
+                    "sides": sorted(suspect), "trim_s": cfg.boundary_trim_s,
+                    "evidence": suspect}
+                results[idx] = rerun
+            else:
+                r["memory_eligible"] = False
+                r["degraded"] = True
+                r.setdefault("degraded_reason", "boundary_tail")
+                r["degrade_reasons"].append(
+                    f"段{'/'.join(sorted(suspect))}边缘窗口疑似邻段说话人"
+                    f"尾音（{suspect}），裁剪重跑未确认干净单人，不入记忆")
+                r["boundary_suspect"] = suspect
+        return results
+
     def process_long(self, samples, sr=SR, use_diarization=None):
         """Long audio -> per-segment orchestration + timeline.
 
@@ -827,9 +967,12 @@ class Orchestrator:
                     guest_labels[r["cluster"]] = f"访客{len(guest_labels) + 1}"
                 r["guest_label"] = guest_labels[r["cluster"]]
             results.append(r)
+        results = self._boundary_guard(chunks, results, sr)
         speakers, timeline = {}, []
         for r in results:
             for sp in r["speakers"]:
+                if sp.get("boundary_suspect"):
+                    continue
                 label = sp["speaker"] or r["guest_label"] or "访客"
                 entry = {"start_s": r["start_s"], "end_s": r["end_s"],
                          "speaker": sp["speaker"], "label": label,
@@ -837,7 +980,9 @@ class Orchestrator:
                          "text": sp["text"],
                          "memory_eligible": bool(r["memory_eligible"]
                                                  and sp["verified"]
-                                                 and sp["speaker"])}
+                                                 and sp["speaker"]
+                                                 and sp.get("memory_eligible")
+                                                 is not False)}
                 # Overlapping chunks are processed independently and can
                 # both surface the same verified track; keep one copy.
                 if any(e["speaker"] and e["speaker"] == entry["speaker"]

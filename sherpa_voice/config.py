@@ -179,6 +179,44 @@ class Config:
     # noise-like window is not speaker evidence.
     eligible_gate_window_flatness_max: float = 0.6
 
+    # Boundary guard for process_long (2026-12-27): diarization/VAD
+    # segment boundaries carry ~0.1-0.5s error, so a segment can start
+    # with the previous speaker's tail (or end with the next speaker's
+    # head). Two measured failure modes (results/boundary_tail/):
+    # (1) probe fake track: a pure Jules 6s chunk (adjacent to Maya)
+    #     verified a Maya track (self 0.57-0.67, garbled Jules text,
+    #     eligible) -- VoxLock extraction of the dominant speaker can
+    #     embed as the neighbour. Raw 1s-window support separates it:
+    #     fake Maya interior-window max 0.133 vs true second speakers
+    #     >=0.344 (aishell mix, A at -6dB; room/drive >=0.58).
+    #     Non-dominant verified tracks in process_long with interior
+    #     support below boundary_support_min are marked suspect and
+    #     never memory-eligible (text kept in segment detail, excluded
+    #     from timeline/recognized).
+    # (2) single-track edge contamination: 0.5-0.8s of neighbour speech
+    #     at a segment edge lands in the eligible transcript (e.g.
+    #     "的困境，" attributed to B). The 0.5s edge window's top
+    #     speaker flips to the neighbour (score 0.38-0.64, margin over
+    #     the segment speaker >=0.10) while clean edges top the segment
+    #     speaker. Suspect edges facing a different-speaker neighbour
+    #     are trimmed by boundary_trim_s and reprocessed; if the rerun
+    #     is not a clean single of the same speaker, eligibility is
+    #     dropped instead (degrade, never fake-attribute).
+    boundary_guard_enabled: bool = True
+    boundary_support_min: float = 0.22
+    boundary_support_window_s: float = 1.0
+    boundary_support_hop_s: float = 0.5
+    boundary_edge_window_s: float = 0.5
+    # Edge top matching the adjacent segment's speaker: 0.30 (true
+    # contamination measured 0.334-0.64). Edge top not matching any
+    # adjacent identity needs 0.45: a clean Jules head window tops
+    # Maya at 0.360 (similar opening phrase), which must not trim.
+    boundary_edge_top_min: float = 0.30
+    boundary_edge_top_min_unmatched: float = 0.45
+    boundary_edge_margin_min: float = 0.10
+    boundary_trim_s: float = 0.5
+    boundary_adjacent_gap_s: float = 1.0
+
     # ASR post-processing: remove adjacent repeated CJK segments
     # (isolated-track stutter: 驾驶设置设置/高速高速). Conservative
     # rules + whitelist in audio_utils.dedupe_asr_text; removals are

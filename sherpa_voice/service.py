@@ -451,9 +451,14 @@ class VoiceService:
                 "guest_label": (seg.get("guest_label")
                                 if not sid else None),
                 "memory_eligible": bool(seg["memory_eligible"]
-                                        and sp["verified"] and sid),
+                                        and sp["verified"] and sid
+                                        and sp.get("memory_eligible")
+                                        is not False),
                 "degraded": seg["degraded"],
             })
+            if sp.get("boundary_suspect"):
+                tracks[-1]["boundary_suspect"] = True
+                tracks[-1]["boundary_support"] = sp.get("boundary_support")
             if sp.get("deduped_segments"):
                 tracks[-1]["text_raw"] = sp.get("text_raw")
                 tracks[-1]["deduped_segments"] = sp["deduped_segments"]
@@ -468,7 +473,8 @@ class VoiceService:
         for opt in ("cluster", "guest_label", "overlap",
                     "probe", "probes", "probe_candidates", "single_accept",
                     "asr_dedupe", "degraded_reason", "eligible_gate",
-                    "fast_single_check",
+                    "fast_single_check", "boundary_trimmed",
+                    "boundary_suspect",
                     "candidate_tracks", "track_text_similarity"):
             if opt in seg:
                 out[opt] = seg[opt]
@@ -965,7 +971,7 @@ class VoiceService:
             speakers = {}
             for seg in segments:
                 for tr in seg["tracks"]:
-                    if tr["speaker_id"]:
+                    if tr["speaker_id"] and not tr.get("boundary_suspect"):
                         speakers.setdefault(tr["speaker_id"], {
                             "name": tr["name"], "utterances": []}
                         )["utterances"].append({

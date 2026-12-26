@@ -5,6 +5,19 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **长音频段边界尾音污染**：diarization/VAD 段界误差把邻段
+  说话人尾音带进本段，探针可能假认邻人并标 eligible 污染
+  记忆（纯 Jules 6s 段假认 Maya 轨 self 0.57–0.67），单轨
+  eligible 文本也会串入邻段词。`process_long` 新增边界守卫：
+  非占优轨需内部窗口声纹支持 ≥0.22（假轨实测 0.133、真第二
+  人 ≥0.344），不足标 `boundary_suspect` 不入记忆并排除出
+  timeline/recognized；eligible 单人段边缘窗 top 为邻段说话人
+  时裁边 0.5s 重跑，确认不了干净单人则降级。短音频路径未动。
+  回归：双人 6/6 CER 0.66% 不变、长音频认出 4 人、api_smoke
+  全 PASS、audio_v2 ALL_PASS。
+
 ### 新增
 
 - **说话人日志（diarization）接入长音频**：pyannote
