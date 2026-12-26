@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sherpa-voice"
-version = "0.1.0"
+version = "0.3.0"
 description = "双人叠音拆轨 + 声纹识别 + 转写 + EverOS 按人长期记忆（sherpa-onnx）"
 readme = "README.md"
 license = { text = "MIT" }

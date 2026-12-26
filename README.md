@@ -1,5 +1,10 @@
 # sherpa_voice — 双人叠音拆轨 + 声纹识别 + 转写 + 按人长期记忆
 
+[![CI](https://github.com/AI-J-IN/EverOS-Sherpa-Onnx-VoicePrint/actions/workflows/test.yml/badge.svg)](https://github.com/AI-J-IN/EverOS-Sherpa-Onnx-VoicePrint/actions/workflows/test.yml)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue)](pyproject.toml)
+
 两个人同时说话的录音，进来后拆成每人一条轨，认出是谁、转成文字，
 再按人写入 EverOS 长期记忆，之后可按人检索。全部语音推理本地 CPU
 运行（sherpa-onnx / ONNX Runtime），不依赖 GPU。
@@ -150,7 +155,20 @@ tests/          回归与 EverOS 验证脚本（--dry-run 无需 key）
 scripts/        run_service.sh、download_models.sh
 web/            前端演示页（原生 HTML/JS，服务根路径托管）
 models/         模型（不入库，脚本下载）
+CHANGELOG.md    更新日志（Keep a Changelog）
+CONTRIBUTING.md 贡献指南
+SECURITY.md     安全政策与使用须知
 ```
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 v0.3.0。
+
+## 贡献
+
+欢迎 Issue 与 PR，请先读 [CONTRIBUTING.md](CONTRIBUTING.md) 与
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)；安全问题见
+[SECURITY.md](SECURITY.md)。
 
 ## License
 
