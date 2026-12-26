@@ -106,11 +106,13 @@ class Orchestrator:
         isolated, timing = self.engine.isolate(name, info["reference_path"], samples)
         scores, ranked, emb_t = self._scores(isolated)
         text, asr_t = self.engine.asr(isolated)
+        dedupe = self.engine.last_asr_dedupe()
         ok, margin, chars = self._verify(name, scores, text)
         return {
             "speaker": name, "text": text, "scores": scores,
             "self_score": scores[name], "margin": margin, "asr_chars": chars,
             "verified": ok, "isolated_samples": isolated,
+            "asr_dedupe": dedupe,
             "timing": {**timing, "embedding_s": emb_t, "asr_s": asr_t},
         }
 
@@ -232,9 +234,14 @@ class Orchestrator:
             self._emit_log({k: v for k, v in result.items()})
             return result
 
-        def speaker_entry(name, text, self_score, mgn, verified=True):
-            return {"speaker": name, "text": text, "self_score": self_score,
-                    "margin": mgn, "verified": verified}
+        def speaker_entry(name, text, self_score, mgn, verified=True,
+                          dedupe=None):
+            entry = {"speaker": name, "text": text, "self_score": self_score,
+                     "margin": mgn, "verified": verified}
+            if dedupe:
+                entry["text_raw"] = dedupe["text_raw"]
+                entry["deduped_segments"] = dedupe["deduped_segments"]
+            return entry
 
         def unknown_entry(text):
             return {"speaker": None, "text": text, "self_score": top_score,
@@ -243,6 +250,9 @@ class Orchestrator:
         def raw_asr():
             text, asr_t = self.engine.asr(samples)
             timings["asr_s"] = asr_t
+            dedupe = self.engine.last_asr_dedupe()
+            if dedupe:
+                result["asr_dedupe"] = dedupe
             return text
 
         # visitor: top below isolation line and nobody else over gate
@@ -313,7 +323,8 @@ class Orchestrator:
                 result["degrade_reasons"].append(
                     f"残差能量比 {result['residual_ratio']} 过高，疑似还有未拆出说话人")
             result["speakers"] = [
-                speaker_entry(tr["speaker"], tr["text"], tr["self_score"], tr["margin"])
+                speaker_entry(tr["speaker"], tr["text"], tr["self_score"],
+                              tr["margin"], dedupe=tr.get("asr_dedupe"))
                 for tr in kept]
             result["memory_eligible"] = not short and not result["degraded"]
             return finish("multi")
@@ -415,12 +426,15 @@ class Orchestrator:
                     "探针验证通过但占优轨未验证或两轨转写高度相似，只保留探针说话人")
                 result["speakers"] = [speaker_entry(
                     verified_probe["speaker"], verified_probe["text"],
-                    verified_probe["self_score"], verified_probe["margin"])]
+                    verified_probe["self_score"], verified_probe["margin"],
+                    dedupe=verified_probe.get("asr_dedupe"))]
                 return finish("probe_degraded")
             result["speakers"] = [
-                speaker_entry(top, first["text"], first["self_score"], first["margin"]),
+                speaker_entry(top, first["text"], first["self_score"],
+                              first["margin"], dedupe=first.get("asr_dedupe")),
                 speaker_entry(verified_probe["speaker"], verified_probe["text"],
-                              verified_probe["self_score"], verified_probe["margin"]),
+                              verified_probe["self_score"], verified_probe["margin"],
+                              dedupe=verified_probe.get("asr_dedupe")),
             ]
             result["memory_eligible"] = not short and not result["degraded"]
             return finish("probe")

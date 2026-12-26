@@ -23,6 +23,15 @@ SHERPA_VOICE_TOKEN=xxxx scripts/run_service.sh   # 开鉴权
 > 记忆路由、不是身份认证。设 token 后所有 `/api/*` 需
 > `Authorization: Bearer <token>`；`/health` 公开但不含说话人细节。
 
+## 前端演示页
+
+服务根路径 `GET /` 返回 `web/index.html`（原生 HTML/CSS/JS，零依赖）：
+录音/上传注册、追加参考音、说话人列表/删除、录音/上传识别、长音频分段、
+write_memory 开关与 session 策略。页面本身公开（不含数据），`/api/*`
+仍按 token 鉴权；页面里可填 Bearer token（存 sessionStorage）。
+麦克风录音需通过 localhost 或 https 打开（浏览器限制），录音在浏览器端
+转 16kHz WAV 后上传。
+
 ## 通用约定
 
 - 音频入参（主）：`multipart/form-data`，文件字段名 `audio`。
@@ -60,11 +69,11 @@ curl http://127.0.0.1:8766/health
 ### POST /api/register
 
 字段：`speaker_id`（必填，1–64 位字母/数字/._-）、`name`（可选，默认=id）、
-`sex`（可选 male/female/other/unknown）、`overwrite`（可选 true 覆盖已有）、
+`sex`（可选 male/female/other/unknown）、`overwrite`（可选 true 覆盖已有）、`append`（可选 true 追加参考音，多参考音声纹取平均、隔离用质量最好一条）、
 `audio`（注册音频，建议 ≥5s 干净语音）。
 
 质量门不合格 → **422**，`error.details.quality.rejects` 给原因和重录建议，
-不注册。已存在且未 overwrite → 409。成功 201（覆盖 200），参考音存到
+不注册。已存在且未 overwrite/append → 409。成功 201（覆盖/追加 200，响应含 reference_count），参考音存到
 `data/references/<speaker_id>.wav`，注册表持久化到 registry JSON。
 
 ```bash

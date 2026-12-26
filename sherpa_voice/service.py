@@ -94,6 +94,7 @@ class ServiceConfig:
     everos_api_key: str = None        # EVEROS_API_KEY; None = writes off
     everos_base_url: str = None       # EVEROS_BASE_URL override (self-host)
     everos_mock: bool = False         # test only: mock transport, no HTTP
+    web_dir: Path = None              # demo page dir; None = auto-detect
 
     @classmethod
     def from_env(cls):
@@ -117,6 +118,8 @@ class ServiceConfig:
         cfg.everos_api_key = env.get("EVEROS_API_KEY") or None
         cfg.everos_base_url = env.get("EVEROS_BASE_URL") or None
         cfg.everos_mock = truthy(env.get("SHERPA_VOICE_EVEROS_MOCK", ""))
+        if env.get("SHERPA_VOICE_WEB_DIR"):
+            cfg.web_dir = Path(env["SHERPA_VOICE_WEB_DIR"])
         return cfg
 
 
@@ -314,6 +317,7 @@ class VoiceService:
             "sex": info.get("sex"),
             "enrolled_at": info.get("enrolled_at"),
             "has_reference": bool(info.get("reference_path")),
+            "reference_count": len(info.get("references") or [1]),
             "quality_passed": quality.get("passed"),
             "quality_metrics": quality.get("metrics"),
         }
@@ -341,6 +345,9 @@ class VoiceService:
                                         and sp["verified"] and sid),
                 "degraded": seg["degraded"],
             })
+            if sp.get("deduped_segments"):
+                tracks[-1]["text_raw"] = sp.get("text_raw")
+                tracks[-1]["deduped_segments"] = sp["deduped_segments"]
         out = {k: seg[k] for k in (
             "start_s", "end_s", "duration_s", "path", "raw_scores", "top",
             "top_score", "second", "second_score", "margin",
@@ -350,6 +357,7 @@ class VoiceService:
         out["top_speaker_id"] = out.pop("top", None)
         out["second_speaker_id"] = out.pop("second", None)
         for opt in ("probe", "probes", "probe_candidates", "single_accept",
+                    "asr_dedupe",
                     "fast_single_check",
                     "candidate_tracks", "track_text_similarity"):
             if opt in seg:
@@ -478,6 +486,7 @@ class VoiceService:
         if sex not in ALLOWED_SEX:
             raise ApiError(400, "bad_sex", "sex 只能是 male/female/other/unknown")
         overwrite = truthy(fields.get("overwrite", "false"))
+        append = truthy(fields.get("append", "false")) and not overwrite
         samples, meta = decode_audio(audio_bytes, self.cfg.max_register_s,
                                      "注册音频")
         quality = check_enrollment(samples, SR)
@@ -488,20 +497,25 @@ class VoiceService:
 
         def do_register():
             existed = speaker_id in self.registry.speakers
-            if existed and not overwrite:
+            if existed and not overwrite and not append:
                 raise ApiError(409, "speaker_exists",
                                f"speaker_id {speaker_id} 已存在，"
-                               "覆盖请传 overwrite=true")
+                               "覆盖请传 overwrite=true，"
+                               "追加参考音请传 append=true")
             ref_dir = self.cfg.data_dir / "references"
             ref_dir.mkdir(parents=True, exist_ok=True)
-            ref_path = ref_dir / f"{speaker_id}.wav"
+            # appends get their own file; first/overwrite uses <id>.wav
+            ref_path = (ref_dir / f"{speaker_id}__{uuid.uuid4().hex[:8]}.wav"
+                        if append and existed
+                        else ref_dir / f"{speaker_id}.wav")
             tmp_path = ref_dir / f".{speaker_id}.{uuid.uuid4().hex[:8]}.tmp.wav"
             write_audio(tmp_path, samples, SR)
             try:
                 self.engine.evict_denoiser(speaker_id)  # stale reference guard
                 result = self.registry.register_samples(
                     self.engine, speaker_id, samples, SR, ref_path,
-                    sex=sex, display_name=name, quality=quality)
+                    sex=sex, display_name=name, quality=quality,
+                    append=append)
                 tmp_path.replace(ref_path)
             finally:
                 tmp_path.unlink(missing_ok=True)
@@ -510,7 +524,9 @@ class VoiceService:
 
         existed, result = self._run_gated(do_register)
         return (200 if existed else 201), {
-            "registered": True, "overwritten": existed,
+            "registered": True, "overwritten": existed and not append,
+            "appended": bool(result.get("appended")),
+            "reference_count": result.get("reference_count", 1),
             "speaker": self._speaker_public(
                 speaker_id, self.registry.speakers[speaker_id]),
             "quality": quality, "audio": meta}
@@ -521,22 +537,29 @@ class VoiceService:
             if info is None:
                 raise ApiError(404, "speaker_not_found",
                                f"speaker_id {speaker_id} 不存在")
-            ref = Path(info.get("reference_path") or "")
+            ref_paths = [r.get("path") for r in info.get("references") or []]
+            if info.get("reference_path") not in ref_paths:
+                ref_paths.append(info.get("reference_path"))
             self.registry.remove(speaker_id)
             self.engine.evict_denoiser(speaker_id)
             self._speaker_count = len(self.registry.speakers)
             # only delete reference files this service owns (uploaded ones);
             # pre-existing registry entries may point at user files elsewhere
             owned_dir = (self.cfg.data_dir / "references").resolve()
-            removed_file = False
-            try:
-                if ref.resolve().parent == owned_dir and ref.exists():
-                    ref.unlink()
-                    removed_file = True
-            except OSError:
-                pass
+            removed = 0
+            for rp in ref_paths:
+                if not rp:
+                    continue
+                ref = Path(rp)
+                try:
+                    if ref.resolve().parent == owned_dir and ref.exists():
+                        ref.unlink()
+                        removed += 1
+                except OSError:
+                    pass
             return {"deleted": True, "speaker_id": speaker_id,
-                    "reference_file_removed": removed_file}
+                    "reference_file_removed": removed > 0,
+                    "reference_files_removed": removed}
         return self._run_gated(do_delete)
 
     def utterance(self, audio_bytes, fields=None):
@@ -595,6 +618,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # replaced by structured log below
         pass
 
+    def _send_html(self, status, body, request_id):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Request-Id", request_id)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        return len(body)
+
     def _send_json(self, status, obj, request_id):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -645,6 +678,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/health" and method == "GET":
             return 200, svc.health()
+        if path in ("/", "/index.html") and method in ("GET", "HEAD"):
+            # demo page (static, no data; /api/* still enforces auth)
+            candidates = [svc.cfg.web_dir] if svc.cfg.web_dir else []
+            candidates += [PKG_DIR.parent / "web", PKG_DIR / "web"]
+            for cand in candidates:
+                page = Path(cand) / "index.html"
+                if page.exists():
+                    return 200, ("__html__", page.read_bytes())
+            raise ApiError(404, "not_found", "演示页未找到（web/index.html）")
         if not path.startswith("/api/"):
             raise ApiError(404, "not_found", f"未知路径 {path}")
         if not self._authorized():
@@ -680,7 +722,10 @@ class Handler(BaseHTTPRequestHandler):
         status, size = 500, 0
         try:
             status, obj = self._dispatch()
-            size = self._send_json(status, obj, request_id)
+            if isinstance(obj, tuple) and obj and obj[0] == "__html__":
+                size = self._send_html(status, obj[1], request_id)
+            else:
+                size = self._send_json(status, obj, request_id)
         except ApiError as e:
             status = e.status
             err = {"error": {"code": e.code, "message": e.message},

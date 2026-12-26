@@ -68,6 +68,12 @@ class Config:
     text_similarity_max: float = 0.70    # two tracks more similar => fake/crosstalk
     residual_ratio_max: float = 0.20     # mix energy unexplained by tracks
 
+    # ASR post-processing: remove adjacent repeated CJK segments
+    # (isolated-track stutter: 驾驶设置设置/高速高速). Conservative
+    # rules + whitelist in audio_utils.dedupe_asr_text; removals are
+    # logged per track (text_raw/deduped_segments). Default on.
+    asr_dedupe: bool = True
+
     # policy
     short_utterance_s: float = 3.0       # below this: no long-term memory write
     max_candidates: int = 4              # cap on per-speaker isolation attempts

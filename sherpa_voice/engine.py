@@ -18,7 +18,7 @@ from collections import OrderedDict
 import numpy as np
 import sherpa_onnx
 
-from .audio_utils import SR, pcm16_roundtrip
+from .audio_utils import SR, dedupe_asr_text, pcm16_roundtrip
 from .config import Config
 
 
@@ -43,7 +43,8 @@ class Engine:
             language="zh", use_itn=True,
             debug=False, provider="cpu")
         self.load_times["sensevoice_s"] = round(time.perf_counter() - t, 3)
-        self._denoisers = OrderedDict()  # speaker -> denoiser (LRU)
+        self._local = threading.local()  # per-thread ASR dedupe record
+        self._denoisers = OrderedDict()  # (speaker, ref_path) -> denoiser (LRU)
         self._cache_lock = threading.Lock()
         self._create_lock = threading.Lock()
 
@@ -60,20 +61,34 @@ class Engine:
         stream = self.recognizer.create_stream()
         stream.accept_waveform(sr, np.asarray(samples, dtype=np.float32))
         self.recognizer.decode_stream(stream)
-        return stream.result.text.strip(), round(time.perf_counter() - t, 3)
+        text = stream.result.text.strip()
+        self._local.dedupe = None
+        if getattr(self.cfg, "asr_dedupe", True):
+            clean, removed = dedupe_asr_text(text)
+            if removed:
+                self._local.dedupe = {"text_raw": text,
+                                      "deduped_segments": removed}
+                text = clean
+        return text, round(time.perf_counter() - t, 3)
+
+    def last_asr_dedupe(self):
+        """Dedupe record of this thread's most recent asr() call, or
+        None. Thread-local so parallel tracks don't cross records."""
+        return getattr(self._local, "dedupe", None)
 
     def _denoiser(self, speaker, reference_path):
+        key = (speaker, str(reference_path))
         with self._cache_lock:
-            if speaker in self._denoisers:
-                self._denoisers.move_to_end(speaker)
-                return self._denoisers[speaker], 0.0
+            if key in self._denoisers:
+                self._denoisers.move_to_end(key)
+                return self._denoisers[key], 0.0
         # Creation is CPU-bound (~0.56s); serialize it so two threads racing
         # on the same new speaker don't both pay. Cache hits never wait here.
         with self._create_lock:
             with self._cache_lock:
-                if speaker in self._denoisers:
-                    self._denoisers.move_to_end(speaker)
-                    return self._denoisers[speaker], 0.0
+                if key in self._denoisers:
+                    self._denoisers.move_to_end(key)
+                    return self._denoisers[key], 0.0
             t = time.perf_counter()
             config = sherpa_onnx.OfflineSpeechDenoiserConfig(
                 model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
@@ -87,7 +102,7 @@ class Engine:
             denoiser = sherpa_onnx.OfflineSpeechDenoiser(config)
             create_s = round(time.perf_counter() - t, 3)
             with self._cache_lock:
-                self._denoisers[speaker] = denoiser
+                self._denoisers[key] = denoiser
                 while len(self._denoisers) > self.cfg.denoiser_cache_size:
                     _, evicted = self._denoisers.popitem(last=False)
                     del evicted  # in-use objects survive via caller reference
@@ -98,12 +113,12 @@ class Engine:
         """Drop cached denoiser (speaker deleted / re-registered with a new
         reference). In-flight calls keep their local reference alive."""
         with self._cache_lock:
-            evicted = self._denoisers.pop(speaker, None)
-        found = evicted is not None
-        if found:
+            keys = [k for k in self._denoisers if k[0] == speaker]
+            evicted = [self._denoisers.pop(k) for k in keys]
+        if evicted:
             del evicted
             gc.collect()
-        return found
+        return bool(keys)
 
     def isolate(self, speaker, reference_path, samples, sr=SR):
         """Return (pcm16-roundtripped isolated samples, timing dict)."""

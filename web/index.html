@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sherpa_voice 演示 — 双人叠音拆轨 + 声纹 + 按人记忆</title>
+<style>
+  :root{--bg:#0f1419;--card:#1a222c;--line:#2b3644;--text:#e6edf3;--muted:#8b98a5;
+        --accent:#2f81f7;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  header{padding:20px 24px 8px}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:13px}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));
+       gap:16px;padding:16px 24px 32px;max-width:1200px;margin:0 auto}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .card h2{font-size:15px;margin:0 0 12px}
+  label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+  input[type=text],input[type=password],select{width:100%;padding:8px 10px;border-radius:8px;
+    border:1px solid var(--line);background:#0d1117;color:var(--text);font-size:14px}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;
+    padding:8px 14px;font-size:14px;cursor:pointer;margin:8px 6px 0 0}
+  button.secondary{background:#21262d;border:1px solid var(--line);color:var(--text)}
+  button.danger{background:transparent;border:1px solid var(--bad);color:var(--bad);
+    padding:2px 10px;font-size:12px;margin:0}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.recording{background:var(--bad)}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .hint{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.6}
+  .status{font-size:13px;margin-top:10px;white-space:pre-wrap;word-break:break-all}
+  .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)}
+  .speaker{display:flex;justify-content:space-between;align-items:center;
+    padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+  .speaker:last-child{border-bottom:0}
+  .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;
+    border:1px solid var(--line);color:var(--muted);margin-left:6px}
+  .tag.ok{color:var(--ok);border-color:var(--ok)}
+  .tag.warn{color:var(--warn);border-color:var(--warn)}
+  .track{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:10px}
+  .track .who{font-weight:600}
+  .track .text{margin-top:4px;line-height:1.6}
+  .track .meta{font-size:12px;color:var(--muted);margin-top:6px}
+  audio{width:100%;margin-top:8px}
+  .switch{display:flex;align-items:center;gap:8px;font-size:13px;margin-top:12px}
+  .switch input{width:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>sherpa_voice 演示</h1>
+  <div class="sub">双人叠音拆轨 · 声纹识别 · 转写 · EverOS 按人记忆（本地 CPU 推理）</div>
+  <div class="sub" id="health">正在连接服务…</div>
+</header>
+<main>
+  <section class="card">
+    <h2>1. 注册说话人</h2>
+    <label>说话人 ID（英文/数字）</label>
+    <input type="text" id="reg-id" placeholder="如 alice">
+    <label>显示名</label>
+    <input type="text" id="reg-name" placeholder="如 小丽">
+    <label>性别（可选）</label>
+    <select id="reg-sex">
+      <option value="">未填</option><option value="female">女</option>
+      <option value="male">男</option><option value="other">其他</option>
+    </select>
+    <div class="row">
+      <button id="reg-rec">● 录音注册</button>
+      <button class="secondary" id="reg-append">录音追加参考音</button>
+      <label class="secondary" style="margin:8px 0 0">
+        <button class="secondary" id="reg-file-btn" type="button">上传音频注册</button>
+        <input type="file" id="reg-file" accept="audio/*" hidden>
+      </label>
+    </div>
+    <audio id="reg-audio" controls hidden></audio>
+    <div class="hint">建议在安静环境连续说 5 秒以上。追加参考音：同一人多录几条，
+      声纹取平均、隔离用质量最好的一条。麦克风录音需要通过
+      <b>localhost</b> 或 <b>https</b> 打开本页（浏览器安全限制）。</div>
+    <div class="status" id="reg-status"></div>
+  </section>
+
+  <section class="card">
+    <h2>2. 已注册说话人</h2>
+    <div id="speakers"><span class="hint">加载中…</span></div>
+    <button class="secondary" id="refresh-speakers">刷新</button>
+  </section>
+
+  <section class="card">
+    <h2>3. 识别（单人 / 双人叠音）</h2>
+    <div class="row">
+      <button id="utt-rec">● 录音识别</button>
+      <button class="secondary" id="utt-file-btn" type="button">上传音频识别</button>
+      <input type="file" id="utt-file" accept="audio/*" hidden>
+      <button class="secondary" id="long-file-btn" type="button">上传长音频（分段）</button>
+      <input type="file" id="long-file" accept="audio/*" hidden>
+    </div>
+    <audio id="utt-audio" controls hidden></audio>
+    <label class="switch"><input type="checkbox" id="write-memory">
+      识别后写入 EverOS 长期记忆（需服务端已配置 EVEROS_API_KEY）</label>
+    <label>记忆 session 策略</label>
+    <select id="session-strategy">
+      <option value="per_user">per_user（个人记忆，互不可见）</option>
+      <option value="shared">shared（共享记忆，互相可见）</option>
+    </select>
+    <div class="hint">两个人同时说话也可以：系统会拆轨并分别认人。
+      认不准、访客、降级、短于 3 秒的内容不会写入记忆。</div>
+    <div class="status" id="utt-status"></div>
+    <div id="result"></div>
+  </section>
+
+  <section class="card">
+    <h2>访问令牌（可选）</h2>
+    <label>Bearer token（服务端设置了 SHERPA_VOICE_TOKEN 时才需要）</label>
+    <input type="password" id="token" placeholder="未设置鉴权可留空">
+    <div class="hint">只保存在本页 sessionStorage，不上传到第三方。</div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const tokenInput = $("token");
+tokenInput.value = sessionStorage.getItem("sherpa_token") || "";
+tokenInput.addEventListener("change", () =>
+  sessionStorage.setItem("sherpa_token", tokenInput.value.trim()));
+
+function authHeaders() {
+  const t = tokenInput.value.trim();
+  return t ? { "Authorization": "Bearer " + t } : {};
+}
+async function api(path, options = {}) {
+  const resp = await fetch(path, {
+    ...options, headers: { ...authHeaders(), ...(options.headers || {}) } });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = data.error || {};
+    const detail = err.details && err.details.quality
+      ? "\n" + err.details.quality.rejects.map(r => "· " + r.message + "（" + r.advice + "）").join("\n")
+      : "";
+    throw new Error((err.message || ("HTTP " + resp.status)) + detail);
+  }
+  return data;
+}
+function setStatus(id, text, cls) {
+  const el = $(id); el.textContent = text; el.className = "status " + (cls || "");
+}
+
+/* ---------- 录音：getUserMedia + MediaRecorder，停止后转 16kHz WAV ---------- */
+let recorder = null, chunks = [], recTarget = null;
+async function toggleRecord(button, onDone) {
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error("当前环境不支持麦克风（需 localhost 或 https），请改用上传音频");
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  chunks = []; recTarget = { button, onDone, stream };
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    button.textContent = button.dataset.label;
+    button.classList.remove("recording");
+    try {
+      const blob = new Blob(chunks, { type: recorder.mimeType });
+      const wav = await blobToWav16k(blob);
+      await onDone(wav);
+    } catch (e) { onDone(null, e); }
+  };
+  button.dataset.label = button.textContent;
+  button.textContent = "■ 停止录音";
+  button.classList.add("recording");
+  recorder.start();
+}
+async function blobToWav16k(blob) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+  const sr = 16000, len = Math.round(buf.duration * sr);
+  const off = new OfflineAudioContext(1, len, sr);
+  const src = off.createBufferSource(); src.buffer = buf;
+  src.connect(off.destination); src.start();
+  const rendered = await off.startRendering();
+  const samples = rendered.getChannelData(0);
+  const out = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); out.setUint32(4, 36 + samples.length * 2, true); wstr(8, "WAVEfmt ");
+  out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true);
+  out.setUint32(24, sr, true); out.setUint32(28, sr * 2, true);
+  out.setUint16(32, 2, true); out.setUint16(34, 16, true); wstr(36, "data");
+  out.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    out.setInt16(44 + i * 2, v * 32767, true);
+  }
+  return new Blob([out.buffer], { type: "audio/wav" });
+}
+function preview(audioId, blob) {
+  const el = $(audioId);
+  el.src = URL.createObjectURL(blob); el.hidden = false;
+}
+
+/* ---------- 注册 ---------- */
+async function doRegister(blob, append) {
+  const id = $("reg-id").value.trim();
+  if (!id) { setStatus("reg-status", "请先填说话人 ID", "warn"); return; }
+  preview("reg-audio", blob);
+  setStatus("reg-status", "注册中…");
+  const form = new FormData();
+  form.append("audio", blob, "enroll.wav");
+  form.append("speaker_id", id);
+  form.append("name", $("reg-name").value.trim() || id);
+  if ($("reg-sex").value) form.append("sex", $("reg-sex").value);
+  if (append) form.append("append", "true");
+  try {
+    const r = await api("/api/register", { method: "POST", body: form });
+    setStatus("reg-status",
+      (r.appended ? "已追加参考音" : r.overwritten ? "已覆盖注册" : "注册成功") +
+      "：" + r.speaker.name + "（参考音 " + r.reference_count + " 条）", "ok");
+    loadSpeakers();
+  } catch (e) { setStatus("reg-status", "注册失败：" + e.message, "bad"); }
+}
+$("reg-rec").onclick = () => toggleRecord($("reg-rec"),
+  (blob, err) => err ? setStatus("reg-status", err.message, "bad") : doRegister(blob, false))
+  .catch(e => setStatus("reg-status", e.message, "bad"));
+$("reg-append").onclick = () => toggleRecord($("reg-append"),
+  (blob, err) => err ? setStatus("reg-status", err.message, "bad") : doRegister(blob, true))
+  .catch(e => setStatus("reg-status", e.message, "bad"));
+$("reg-file-btn").onclick = () => $("reg-file").click();
+$("reg-file").onchange = e => { if (e.target.files[0]) doRegister(e.target.files[0], false); };
+
+/* ---------- 说话人列表 ---------- */
+async function loadSpeakers() {
+  try {
+    const r = await api("/api/speakers");
+    $("speakers").innerHTML = r.count === 0
+      ? '<span class="hint">还没有注册说话人，先在左侧注册。</span>'
+      : r.speakers.map(s =>
+          '<div class="speaker"><span>' + escapeHtml(s.name) +
+          '<span class="tag">' + escapeHtml(s.speaker_id) + '</span>' +
+          '<span class="tag">参考音 ' + (s.reference_count || 1) + ' 条</span></span>' +
+          '<button class="danger" data-del="' + escapeHtml(s.speaker_id) + '">删除</button></div>'
+        ).join("");
+    document.querySelectorAll("[data-del]").forEach(btn =>
+      btn.onclick = async () => {
+        if (!confirm("删除说话人 " + btn.dataset.del + "？")) return;
+        try { await api("/api/speakers/" + encodeURIComponent(btn.dataset.del),
+                        { method: "DELETE" }); loadSpeakers(); }
+        catch (e) { alert("删除失败：" + e.message); }
+      });
+  } catch (e) {
+    $("speakers").innerHTML = '<span class="bad">加载失败：' + escapeHtml(e.message) + "</span>";
+  }
+}
+$("refresh-speakers").onclick = loadSpeakers;
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* ---------- 识别 ---------- */
+function trackHtml(tr) {
+  const who = tr.speaker_id ? escapeHtml(tr.name || tr.speaker_id) : "未知说话人（访客）";
+  const tags = [
+    tr.verified ? '<span class="tag ok">已验证</span>' : '<span class="tag warn">未验证</span>',
+    tr.memory_eligible ? '<span class="tag ok">可入记忆</span>'
+                       : '<span class="tag warn">不入记忆</span>',
+    tr.degraded ? '<span class="tag warn">降级</span>' : "",
+    tr.memory_written ? '<span class="tag ok">已写入记忆</span>' : "",
+  ].join("");
+  return '<div class="track"><span class="who">' + who + "</span>" + tags +
+    '<div class="text">' + escapeHtml(tr.text || "（无转写）") + "</div>" +
+    '<div class="meta">声纹分 ' + tr.self_score + " · margin " + tr.margin +
+    (tr.deduped_segments ? " · 已去重：" + escapeHtml(tr.deduped_segments.join("、")) : "") +
+    "</div></div>";
+}
+async function doUtterance(blob, long) {
+  preview("utt-audio", blob);
+  setStatus("utt-status", "识别中…（双人叠音约需数秒）");
+  $("result").innerHTML = "";
+  const form = new FormData();
+  form.append("audio", blob, "utterance.wav");
+  if ($("write-memory").checked) {
+    form.append("write_memory", "true");
+    form.append("session_strategy", $("session-strategy").value);
+  }
+  try {
+    const r = await api(long ? "/api/process_long" : "/api/utterance",
+                        { method: "POST", body: form });
+    const segments = long ? r.segments : [r];
+    $("result").innerHTML = segments.map(seg =>
+      '<div class="hint">' + seg.start_s + "s–" + seg.end_s + "s · 路径 " + seg.path +
+      (seg.degraded ? " · 降级：" + escapeHtml((seg.degrade_reasons || []).join("；")) : "") +
+      "</div>" + seg.tracks.map(trackHtml).join("")).join("");
+    const mem = r.memory || (segments[0] && segments[0].memory);
+    setStatus("utt-status", "完成，耗时 " + (r.elapsed_s ?? segments[0].elapsed_s) + "s" +
+      (mem ? (mem.enabled ? "；记忆已写入 " + mem.written + " 条，跳过 " + mem.skipped + " 条"
+                           : "；记忆未启用（服务端未配置 EVEROS_API_KEY）") : ""), "ok");
+  } catch (e) { setStatus("utt-status", "识别失败：" + e.message, "bad"); }
+}
+$("utt-rec").onclick = () => toggleRecord($("utt-rec"),
+  (blob, err) => err ? setStatus("utt-status", err.message, "bad") : doUtterance(blob, false))
+  .catch(e => setStatus("utt-status", e.message, "bad"));
+$("utt-file-btn").onclick = () => $("utt-file").click();
+$("utt-file").onchange = e => { if (e.target.files[0]) doUtterance(e.target.files[0], false); };
+$("long-file-btn").onclick = () => $("long-file").click();
+$("long-file").onchange = e => { if (e.target.files[0]) doUtterance(e.target.files[0], true); };
+
+/* ---------- 健康检查 ---------- */
+api("/health").then(h => {
+  $("health").textContent = "服务正常 · 已注册 " + h.registered_speakers + " 人 · " +
+    (h.auth_enabled ? "鉴权已开启" : "未开启鉴权（仅限本机）") + " · " +
+    (h.everos_write_configured ? "EverOS 写入已配置" : "EverOS 写入未配置");
+}).catch(e => { $("health").textContent = "服务连接失败：" + e.message; });
+loadSpeakers();
+</script>
+</body>
+</html>

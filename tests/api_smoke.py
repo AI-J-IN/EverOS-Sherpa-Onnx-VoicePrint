@@ -2,7 +2,7 @@
 """End-to-end API smoke test against a running sherpa_voice service.
 
 Assumes a FRESH registry (visitor case needs Maya unregistered), e.g.:
-  SHERPA_VOICE_TOKEN=test-token scripts/run_service.sh --port 18766 \
+  SHERPA_VOICE_TOKEN=test-token sherpa_voice/run_service.sh --port 18766 \
       --registry /tmp/api_registry.json --data-dir /tmp/api_data --log off
   .venv/bin/python tests/api_smoke.py \
       --base http://127.0.0.1:18766 --token test-token
@@ -77,6 +77,18 @@ def main():
     args = ap.parse_args()
     c = Client(args.base, args.token)
 
+    # demo page (static HTML, public; API still enforces auth)
+    try:
+        with urllib.request.urlopen(args.base.rstrip("/") + "/",
+                                    timeout=30) as resp:
+            page = resp.read().decode("utf-8", "replace")
+            page_st, page_ct = resp.status, resp.headers.get_content_type()
+    except urllib.error.HTTPError as e:
+        page, page_st, page_ct = "", e.code, ""
+    check("demo page", page_st == 200 and page_ct == "text/html"
+          and "sherpa_voice" in page and "getUserMedia" in page,
+          f"{page_st} {page_ct} {len(page)}B")
+
     st, r, dt = c.call("GET", "/health", auth=False)
     check("health", st == 200 and r["models_ready"],
           f"{st} {dt:.2f}s speakers={r.get('registered_speakers')}")
@@ -102,6 +114,15 @@ def main():
     st, r, dt = c.upload("/api/register", {"speaker_id": "apiA"},
                          BASE / "aishell/A_enroll.wav")
     check("duplicate register 409", st == 409, f"{st}")
+
+    # multi-reference: append a second utterance to apiA
+    st, r, dt = c.upload("/api/register",
+                         {"speaker_id": "apiA", "append": "true"},
+                         BASE / "aishell/A_test.wav")
+    check("append reference", st == 200 and r.get("appended")
+          and r.get("reference_count") == 2
+          and r["speaker"].get("reference_count") == 2,
+          f"{st} {dt:.2f}s refs={r.get('reference_count')}")
 
     st, r, dt = c.upload(
         "/api/register", {"speaker_id": "apiNoisy"},
@@ -193,8 +214,9 @@ def main():
 
     for sid in ("apiA", "apiB"):
         st, r, dt = c.call("DELETE", f"/api/speakers/{sid}")
-        check(f"delete {sid}", st == 200 and r["deleted"],
-              f"{st} ref_removed={r.get('reference_file_removed')}")
+        check(f"delete {sid}", st == 200 and r["deleted"]
+              and r.get("reference_files_removed", 0) >= (2 if sid == "apiA" else 1),
+              f"{st} refs_removed={r.get('reference_files_removed')}")
     st, r, dt = c.call("DELETE", "/api/speakers/apiA")
     check("delete missing 404", st == 404, f"{st}")
 
