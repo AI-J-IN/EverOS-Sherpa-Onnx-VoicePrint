@@ -81,6 +81,12 @@
 Ask/交接单需服务端配置 `EVEROS_API_KEY`，未配置时接口明确返回
 `enabled=false`。接口细节见 `docs/API.md`。
 
+2026-12-26 真实全链路实测（虚构 Maya/Jules）：叠音拆轨写入 EverOS →
+Ask 按人召回并由 LLM 综合回答（第三方中转 `glm-5.3-flash`，答案带依据、
+访客拒答、无命中不编造、追问带上下文）→ 交接单 Markdown 生成，均通过；
+EverOS search 约 0.4–0.5s，Ask 总耗时约 9–15s 主要在 LLM 生成。
+语音回复 TTS 真朗读仍未测（依赖本机浏览器中文语音，需本地实听）。
+
 ## 快速开始
 
 ```bash
