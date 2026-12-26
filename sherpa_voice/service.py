@@ -61,6 +61,7 @@ from .engine import Engine
 from .orchestrator import Orchestrator
 from .quality import check_enrollment
 from .registry import Registry
+from .everos_adapter import EverOSAdapter, EverOSError
 
 PKG_DIR = Path(__file__).resolve().parent
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
@@ -90,6 +91,9 @@ class ServiceConfig:
     max_register_s: float = 60.0
     max_utterance_s: float = 30.0
     max_long_s: float = 600.0
+    everos_api_key: str = None        # EVEROS_API_KEY; None = writes off
+    everos_base_url: str = None       # EVEROS_BASE_URL override (self-host)
+    everos_mock: bool = False         # test only: mock transport, no HTTP
 
     @classmethod
     def from_env(cls):
@@ -110,6 +114,9 @@ class ServiceConfig:
         cfg.max_queue = int(env.get("SHERPA_VOICE_MAX_QUEUE", cfg.max_queue))
         cfg.request_timeout_s = float(env.get("SHERPA_VOICE_TIMEOUT_S",
                                               cfg.request_timeout_s))
+        cfg.everos_api_key = env.get("EVEROS_API_KEY") or None
+        cfg.everos_base_url = env.get("EVEROS_BASE_URL") or None
+        cfg.everos_mock = truthy(env.get("SHERPA_VOICE_EVEROS_MOCK", ""))
         return cfg
 
 
@@ -254,12 +261,15 @@ def truthy(value):
 # --------------------------------------------------------------------------
 
 class VoiceService:
-    def __init__(self, cfg=None, engine=None, registry=None, orch_cfg=None):
+    def __init__(self, cfg=None, engine=None, registry=None, orch_cfg=None,
+                 everos_adapter=None):
         self.cfg = cfg or ServiceConfig()
         self.engine = engine or Engine(orch_cfg)
         self.registry = registry or Registry(self.cfg.registry_path)
         self.orch = Orchestrator(self.engine, self.registry, cfg=orch_cfg,
                                  log_path=self.cfg.log_path)
+        self.everos_adapter = everos_adapter  # injectable for tests
+        self._everos_calls = []               # mock-mode call log (tests)
         self.started_at = time.time()
         self._state_lock = threading.RLock()   # registry + inference
         self._speaker_count = len(self.registry.speakers)  # health, lock-free
@@ -340,11 +350,89 @@ class VoiceService:
         out["top_speaker_id"] = out.pop("top", None)
         out["second_speaker_id"] = out.pop("second", None)
         for opt in ("probe", "probes", "probe_candidates", "single_accept",
+                    "fast_single_check",
                     "candidate_tracks", "track_text_similarity"):
             if opt in seg:
                 out[opt] = seg[opt]
         out["tracks"] = tracks
         return out
+
+
+    # -- EverOS memory write (optional, opt-in per request) ----------------
+    def _get_everos_adapter(self):
+        if self.everos_adapter is not None:
+            return self.everos_adapter
+        if self.cfg.everos_mock:
+            def transport(method, url, headers, payload, timeout):
+                self._everos_calls.append(
+                    {"url": url, "payload": payload})
+                return 200, {"data": {"mock": True}}
+            self.everos_adapter = EverOSAdapter(transport=transport)
+            return self.everos_adapter
+        if not self.cfg.everos_api_key:
+            return None
+        os.environ.setdefault("EVEROS_API_KEY", self.cfg.everos_api_key)
+        self.everos_adapter = EverOSAdapter(
+            base_url=self.cfg.everos_base_url)
+        return self.everos_adapter
+
+    def _write_memory(self, shaped_segments, fields):
+        """Write eligible tracks to EverOS when requested.
+
+        fields: write_memory=true, session_strategy=per_user|shared
+        (default per_user), session_id optional (shared strategy).
+        Mutates tracks with memory_written/memory_session_id and
+        returns a summary dict, or None when not requested (response
+        shape unchanged). Write failures are per-track, never fail
+        the utterance request.
+        """
+        if not truthy(fields.get("write_memory", "")):
+            return None
+        strategy = (fields.get("session_strategy") or "per_user").strip()
+        if strategy not in ("per_user", "shared"):
+            raise ApiError(400, "bad_session_strategy",
+                           "session_strategy 只能是 per_user 或 shared")
+        adapter = self._get_everos_adapter()
+        shared_session = (fields.get("session_id") or "").strip() or \
+            f"sherpa-shared-{uuid.uuid4().hex[:8]}"
+        summary = {"requested": True, "enabled": adapter is not None,
+                   "session_strategy": strategy, "written": 0,
+                   "skipped": 0, "errors": []}
+        if adapter is None:
+            summary["reason"] = "EVEROS_API_KEY 未设置，记忆写入未启用"
+        sessions_used = set()
+        for seg in shaped_segments:
+            for tr in seg["tracks"]:
+                session_id = (shared_session if strategy == "shared"
+                              else f"sherpa-{tr['speaker_id']}")
+                tr["memory_session_id"] = session_id if tr["speaker_id"] else None
+                if adapter is None or not tr["memory_eligible"]:
+                    tr["memory_written"] = False
+                    summary["skipped"] += 1
+                    continue
+                try:
+                    res = adapter.write_utterance(
+                        tr["speaker_id"], tr["text"], True, session_id,
+                        sender_name=tr["name"])
+                    tr["memory_written"] = bool(res["written"])
+                    if res["written"]:
+                        summary["written"] += 1
+                        sessions_used.add(session_id)
+                    else:
+                        summary["skipped"] += 1
+                except EverOSError as e:
+                    tr["memory_written"] = False
+                    tr["memory_error"] = str(e)
+                    summary["errors"].append(
+                        {"speaker_id": tr["speaker_id"], "error": str(e)})
+        for session_id in sorted(sessions_used):
+            try:
+                adapter.flush(session_id)
+            except EverOSError as e:
+                summary["errors"].append(
+                    {"session_id": session_id, "error": f"flush: {e}"})
+        summary["sessions"] = sorted(sessions_used)
+        return summary
 
     # -- endpoints -----------------------------------------------------------
     def health(self):
@@ -362,6 +450,9 @@ class VoiceService:
             "registered_speakers": self._speaker_count,
             "parallel_workers": self.orch.cfg.parallel_workers,
             "auth_enabled": bool(self.cfg.token),
+            "everos_write_configured": bool(self.cfg.everos_api_key
+                                            or self.cfg.everos_mock
+                                            or self.everos_adapter),
             "uptime_s": round(time.time() - self.started_at, 1),
         }
 
@@ -448,17 +539,21 @@ class VoiceService:
                     "reference_file_removed": removed_file}
         return self._run_gated(do_delete)
 
-    def utterance(self, audio_bytes):
+    def utterance(self, audio_bytes, fields=None):
         samples, meta = decode_audio(audio_bytes, self.cfg.max_utterance_s,
                                      "短音频")
         if meta["duration_s"] < 0.3:
             raise ApiError(422, "audio_too_short", "音频短于 0.3s，无法识别")
         def do():
             self._require_speakers()
-            return self._shape_segment(self.orch.process_segment(samples, SR))
+            seg = self._shape_segment(self.orch.process_segment(samples, SR))
+            memory = self._write_memory([seg], fields or {})
+            if memory is not None:
+                seg["memory"] = memory
+            return seg
         return {"audio": meta, **self._run_gated(do)}
 
-    def process_long(self, audio_bytes):
+    def process_long(self, audio_bytes, fields=None):
         samples, meta = decode_audio(audio_bytes, self.cfg.max_long_s, "长音频")
         if meta["duration_s"] < 0.3:
             raise ApiError(422, "audio_too_short", "音频短于 0.3s，无法识别")
@@ -476,11 +571,15 @@ class VoiceService:
                             "start_s": seg["start_s"], "end_s": seg["end_s"],
                             "text": tr["text"],
                             "memory_eligible": tr["memory_eligible"]})
-            return {"vad_backend": result["vad_backend"],
-                    "duration_s": result["duration_s"],
-                    "segments": segments, "speakers": speakers,
-                    "recognized_speaker_ids": result["recognized_speakers"],
-                    "elapsed_s": result["elapsed_s"]}
+            out = {"vad_backend": result["vad_backend"],
+                   "duration_s": result["duration_s"],
+                   "segments": segments, "speakers": speakers,
+                   "recognized_speaker_ids": result["recognized_speakers"],
+                   "elapsed_s": result["elapsed_s"]}
+            memory = self._write_memory(segments, fields or {})
+            if memory is not None:
+                out["memory"] = memory
+            return out
         return {"audio": meta, **self._run_gated(do)}
 
 
@@ -567,10 +666,11 @@ class Handler(BaseHTTPRequestHandler):
                 return svc.register(fields, audio)
             if path == "/api/quality":
                 return 200, svc.quality(audio)
-            return 200, svc.utterance(audio)
+            return 200, svc.utterance(audio, fields)
         if method == "POST" and path == "/api/process_long":
-            _, audio = parse_request_audio(self, self._read_body(large), large)
-            return 200, svc.process_long(audio)
+            fields, audio = parse_request_audio(
+                self, self._read_body(large), large)
+            return 200, svc.process_long(audio, fields)
         raise ApiError(405, "method_not_allowed",
                        f"{method} {path} 不支持")
 

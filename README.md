@@ -54,10 +54,11 @@
 | 女女同性叠音 | 基本可用，CER 10% |
 | 男男同性叠音 | 硬伤，CER 约 60%，只认 1/2（隔离模型串扰） |
 | 3 人 / 4 人同时说话 | 失效：CER 88.2% / 最好 2/4，降级标注不入记忆 |
-| 陌生人拒识 | 4 个真陌生人 4/4 标 unknown 不入记忆（单人接受线 0.55） |
+| 陌生人拒识 | 扩样 24 条/13–14 人（含男性+THCHS-30 跨域）24/24 判 visitor，零误认；陌生人最高分 0.499 vs 本人最低 0.785 |
 | 真实会议远场（AliMeeting 60s） | 10/10 判访客、零误认 |
 | 强噪声 / 注册音带噪 | 大影响；注册质量门拦截带噪注册音 |
 | 2 秒短指令 | 出现误判；<3 秒标记不入记忆 |
+| 单人延迟（7 人注册表） | 残差预筛后 3–4 候选单人 9.3–13.2s → 2.6–3.3s；双人混音多付约 2s 预筛 |
 | EverOS 记忆端到端 | 叠音拆轨→按人写入→召回 9/9 判定全过、无串话 |
 
 
@@ -109,7 +110,7 @@ curl -L -o models/silero_vad.onnx \
 
 `everos_adapter.py` 零依赖，key 只读环境变量 `EVEROS_API_KEY`
 （`EVEROS_BASE_URL` 可覆盖以便自托管复用）。端到端验证脚本在
-`tests/everos_e2e.py`（`--dry-run` 不发请求）。
+`tests/everos_e2e.py`（`--dry-run` 不发请求）。API 服务也可直接写入：设 `EVEROS_API_KEY` 后请求加 `write_memory=true`（`session_strategy=per_user|shared`），见 `docs/API.md`。
 
 ## 目录结构
 

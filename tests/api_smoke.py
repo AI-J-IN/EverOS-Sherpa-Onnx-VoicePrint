@@ -148,6 +148,41 @@ def main():
           f"recognized={r.get('recognized_speaker_ids')} "
           f"segments={len(r.get('segments', []))}")
 
+    # EverOS memory write (mock transport when service started with
+    # SHERPA_VOICE_EVEROS_MOCK=1; otherwise enabled=false, no write)
+    st, r, dt = c.upload("/api/utterance", {"write_memory": "true"},
+                         BASE / "aishell/A_test.wav")
+    mem = r.get("memory") or {}
+    tr = r["tracks"][0] if r.get("tracks") else {}
+    if mem.get("enabled"):
+        check("memory write solo (mock)", st == 200 and mem["written"] == 1
+              and tr.get("memory_written") is True
+              and tr.get("memory_session_id") == "sherpa-apiA",
+              f"{st} {dt:.2f}s memory={mem}")
+        st, r, dt = c.upload(
+            "/api/utterance",
+            {"write_memory": "true", "session_strategy": "shared",
+             "session_id": "smoke-shared"},
+            BASE / "aishell/mix_AB_0dB.wav")
+        mem = r.get("memory") or {}
+        check("memory write shared dual (mock)",
+              st == 200 and mem.get("written") == 2
+              and mem.get("sessions") == ["smoke-shared"]
+              and all(t.get("memory_written") for t in r["tracks"]),
+              f"{st} {dt:.2f}s memory={mem}")
+        st, r, dt = c.upload("/api/utterance", {"write_memory": "true"},
+                             BASE / "demo_wav/voxlock-v1-room-maya.wav")
+        mem = r.get("memory") or {}
+        check("memory write visitor skipped (mock)",
+              st == 200 and mem.get("written") == 0
+              and not r["tracks"][0].get("memory_written"),
+              f"{st} {dt:.2f}s memory={mem}")
+    else:
+        check("memory write disabled without key",
+              st == 200 and mem.get("requested") and not mem.get("enabled")
+              and tr.get("memory_written") is False,
+              f"{st} memory={mem}")
+
     body, ctype = multipart({}, "audio", "big.wav", b"\0" * 11_000_000)
     st, r, dt = c.call("POST", "/api/utterance", body, ctype)
     check("oversize 413", st == 413, f"{st} code={r['error']['code']}")

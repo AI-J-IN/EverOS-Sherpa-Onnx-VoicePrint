@@ -53,7 +53,7 @@ curl http://127.0.0.1:8766/health
  "model_load_times_s":{"campplus_s":0.5,"sensevoice_s":1.9},
  "models":{"voiceprint":"CAM++ zh-en advanced","asr":"SenseVoiceSmall int8",
            "isolation":"VoxLock v2 (sherpa export)","vad":"Silero"},
- "registered_speakers":4,"parallel_workers":2,"auth_enabled":false,
+ "registered_speakers":4,"parallel_workers":2,"auth_enabled":false,"everos_write_configured":false,
  "uptime_s":12.3}
 ```
 
@@ -120,6 +120,22 @@ curl -X POST http://127.0.0.1:8766/api/utterance -F audio=@mix.wav
 逐候选隔离 / `visitor` 未注册访客（不入记忆）/ `probe_degraded`
 疑似重叠未分离、只返回占优者（不入记忆）。注册表为空 → 409。
 
+可选记忆写入（EverOS）：服务环境变量设 `EVEROS_API_KEY` 后，请求加
+`write_memory=true` 即把 `memory_eligible` 的轨按人写入 EverOS 并 flush；
+`session_strategy=per_user`（默认，每人一个 `sherpa-<speaker_id>` session，
+记忆按人隔离）或 `shared`（同一 session，参与者互相可见；可传
+`session_id` 指定）。响应每轨增加 `memory_written`/`memory_session_id`，
+顶层增加 `memory{requested,enabled,session_strategy,written,skipped,
+sessions,errors}`。未设 key 时 `enabled=false`、不写入；未传
+`write_memory` 时行为与响应不变。写入失败只记在 `memory.errors`，
+不影响识别结果。`EVEROS_BASE_URL` 可指向自托管 EverOS。
+
+```bash
+EVEROS_API_KEY=... scripts/run_service.sh   # 或 sherpa_voice/run_service.sh
+curl -X POST http://127.0.0.1:8766/api/utterance \
+  -F audio=@mix.wav -F write_memory=true -F session_strategy=per_user
+```
+
 base64 备选：
 ```bash
 curl -X POST http://127.0.0.1:8766/api/utterance \
@@ -167,6 +183,5 @@ curl -X POST http://127.0.0.1:8766/api/quality -F audio=@enroll.wav
 ## 能力边界（不要超卖）
 
 双人异性叠音可用；同性双人、3 人以上同时说话、强噪声不可靠，编排层
-降级标注、不入记忆。阈值校准样本只有 4 个基础说话人。EverOS 记忆层
-未接入，`memory_eligible` 是写入前门控信号。详见 README.md / PERF.md /
+降级标注、不入记忆。阈值校准样本只有 4 个基础说话人。EverOS 记忆写入为可选（见上），`memory_eligible` 是写入前门控信号。详见 README.md / PERF.md /
 CALIBRATION.md。

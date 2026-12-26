@@ -123,6 +123,34 @@ class Orchestrator:
             return [f.result() for f in futures]
         return [self._isolate_and_analyze(n, samples) for n in names]
 
+    def _fast_single_check(self, top, samples):
+        """Isolate dominant speaker on loudest window; residual energy
+        ratio decides whether a second speaker can be present. See
+        Config.fast_single_residual_max for measured separation."""
+        n = int(self.cfg.fast_single_window_s * SR)
+        if len(samples) <= n:
+            window, start = samples, 0
+        else:
+            energy = np.convolve(samples.astype(np.float64) ** 2,
+                                 np.ones(n), "valid")
+            start = int(np.argmax(energy))
+            window = samples[start:start + n]
+        info = self.registry.speakers[top]
+        isolated, timing = self.engine.isolate(
+            top, info["reference_path"], window)
+        scores, ranked, emb_t = self._scores(isolated)
+        others = [v for k, v in scores.items() if k != top]
+        margin = round(scores[top] - max(others), 4) if others else scores[top]
+        residual = self._residual_ratio(window, [isolated])
+        passed = (residual is not None
+                  and residual <= self.cfg.fast_single_residual_max
+                  and scores[top] >= self.cfg.voiceprint_threshold
+                  and margin >= self.cfg.margin_threshold)
+        return {"passed": passed, "residual_ratio": residual,
+                "self_score": scores[top], "margin": margin,
+                "window_start_s": round(start / SR, 3),
+                "timing": {**timing, "embedding_s": emb_t}}
+
     def _suspicious(self, track, reference_texts):
         """Failed track that still carries unexplained speech content:
         self score at verification level and a transcript unlike every
@@ -294,8 +322,36 @@ class Orchestrator:
         # gate in raw-score order, parallel chunks, early stop on verified.
         # Dominant track rides in the first chunk when speculative.
         workers = max(1, cfg.parallel_workers)
-        queue = ([top] if cfg.speculative_probe else []) + probe_candidates
         tracks_by_name = {}
+        # Fast single check: only when it can save >=1 probe chunk
+        # (>=2 candidates) and the raw single-accept line is met.
+        # Runs first (window isolation ~1.5s): clean singles return
+        # without any full probe; mixes pay that 1.5s, then the
+        # dominant full track is scheduled into the probe chunks.
+        fast_ran = False
+        if single_accept and len(probe_candidates) >= 2:
+            fast_ran = True
+            fast = self._fast_single_check(top, samples)
+            timings["fast_single_check"] = fast["timing"]
+            result["fast_single_check"] = {
+                k: fast[k] for k in ("passed", "residual_ratio",
+                                     "self_score", "margin",
+                                     "window_start_s")}
+            if fast["passed"] and not probe_truncated:
+                text = raw_asr()
+                result["residual_ratio"] = fast["residual_ratio"]
+                result["speakers"] = [
+                    speaker_entry(top, text, top_score, margin)]
+                result["memory_eligible"] = not short
+                return finish("single")
+        remaining = [n for n in probe_candidates if n not in tracks_by_name]
+        if cfg.speculative_probe and top not in tracks_by_name:
+            # dominant track rides along: first slot normally, second
+            # slot after a fast check (first probe already done)
+            pos = 1 if fast_ran and remaining else 0
+            queue = remaining[:pos] + [top] + remaining[pos:]
+        else:
+            queue = remaining
         verified_probe = None
         for i in range(0, len(queue), workers):
             chunk = queue[i:i + workers]
@@ -376,6 +432,11 @@ class Orchestrator:
         # dominant track. Strangers fail the accept line (top 0.47-0.50).
         text = raw_asr()
         first = tracks_by_name.get(top)
+        if first is None and fast_ran:
+            # fast check failed: need full-track residual before any
+            # clean-single accept (noisy singles pass on full residual)
+            first = self._isolate_and_analyze(top, samples)
+            timings[f"isolate_{top}"] = first["timing"]
         if first is not None:
             result["residual_ratio"] = self._residual_ratio(
                 samples, [first["isolated_samples"]])

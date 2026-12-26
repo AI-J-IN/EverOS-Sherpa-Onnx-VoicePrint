@@ -52,6 +52,18 @@ class Config:
     # candidates at 0.20 vs 0-2 at 0.29 (probe_explore.json).
     second_gate: float = 0.20            # multi-candidate probe trigger
     max_probe_candidates: int = 4        # cap; unprobed remainder => degraded
+    # Fast single check (P0 latency, 2026-12-26): when the raw single-
+    # accept line is met and >=2 probe candidates would be isolated,
+    # isolate the dominant speaker on the loudest 3s window first
+    # (parallel with the first probe). If that track explains the window
+    # (residual energy ratio <= 0.08) there is no second speaker worth
+    # probing. Measured: clean singles residual 0.0003-0.063, mixes
+    # >=0.09 (-9dB weak second 0.090/0.112, equal mixes >=0.16);
+    # a -12dB weak second (0.044/0.068) slips through -- documented
+    # boundary. Noisy singles (MUSAN SNR10, 0.13) fail the check and
+    # fall back to full probing, so failure only costs time.
+    fast_single_window_s: float = 3.0
+    fast_single_residual_max: float = 0.08
     probe_min_asr_chars: int = 4         # content evidence for isolated track
     text_similarity_max: float = 0.70    # two tracks more similar => fake/crosstalk
     residual_ratio_max: float = 0.20     # mix energy unexplained by tracks
