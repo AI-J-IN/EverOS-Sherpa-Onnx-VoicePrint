@@ -189,9 +189,17 @@ curl -X POST http://127.0.0.1:8766/api/quality -F audio=@enroll.wav
 query 并传给 LLM（前端自动带）。
 
 响应：`{enabled, refused, speaker_id, name, question,
-previous_question, answer, answer_source, evidence[], recognition}`。
+previous_question, answer, answer_source, evidence[], evidence_gate,
+recognition}`。
 `evidence` 为依据 episodes（`text`/`timestamp`/`score`，有则带）。
 无命中时 `answer="我还没有这条记忆。"`、`answer_source="none"`。
+
+**证据硬门控**：EverOS 对无命中问题也会返回低分依据。依据相关度
+top 低于 `ASK_MIN_EVIDENCE_SCORE`（默认 0.15；校准：真实实测命中
+top 0.318–0.933、无命中 top 0.063）时直接拒答、不调 LLM，
+`answer_source="gated"`、`evidence=[]`，`evidence_gate` 给出
+`{min_score, top_score, kept, gated_out}`。过线时低于线的依据条目
+也不进答案；无 score 的依据无法门控、保留。
 未设 `EVEROS_API_KEY` 时 `enabled=false`、`answer=null`（录音模式
 仍返回识别结果）。
 
@@ -212,6 +220,28 @@ curl -X POST http://127.0.0.1:8766/api/ask \
   -d '{"speaker_id":"alice","question":"我空调喜欢多少度？"}'
 curl -X POST http://127.0.0.1:8766/api/ask -F audio=@question.wav
 ```
+
+### 访客认领 /api/guests
+
+未知说话人（`visitor` / `single_degraded` 单未知轨、时长 ≥2s）
+会被暂存为访客记录：声纹向量 + 参考音 + 转写文本，**不写、不查
+长期记忆**。同一未知人再次说话按声纹 ≥0.55 合并到同一访客。
+utterance / process_long 响应轨上带 `guest_id` / `guest_created`。
+含已验证轨的降级段不暂存（未知轨可能混有已注册人的话）。
+
+- `GET /api/guests`：访客列表（不返回声纹向量/文件路径），
+  每条含暂存文本，认领前可人工核对。
+- `POST /api/guests/{guest_id}/claim`：JSON
+  `{"speaker_id": "alice", "name": "Alice", "sex": "female",
+  "write_memory": true}`。speaker_id 不存在则新建说话人，
+  已存在则把访客参考音追加为其多参考音之一。
+  `write_memory=true` 时把暂存文本（≥3s 的）写入 EverOS 该
+  说话人记忆（`session_strategy` 同 utterance）。认领后访客
+  记录删除，响应带回全部暂存文本，不静默丢失。
+- `DELETE /api/guests/{guest_id}`：删除访客及暂存文本/参考音。
+
+访客上限 50 个、每访客暂存 50 句。前端演示页有访客列表与
+认领/删除按钮。全部接口同 `/api/*` token 鉴权。
 
 ### POST /api/handoff
 

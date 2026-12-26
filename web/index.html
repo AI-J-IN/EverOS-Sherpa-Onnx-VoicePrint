@@ -97,6 +97,16 @@
   </section>
 
   <section class="card">
+    <h2>待认领访客</h2>
+    <div id="guests"><span class="hint">加载中…</span></div>
+    <button class="secondary" id="refresh-guests">刷新</button>
+    <div class="hint">未知说话人会被暂存为访客（声纹+转写文本），
+      不写长期记忆。认领时填 speaker_id（已存在则追加为参考音，
+      不存在则新建），可选择把暂存文本一并写入 EverOS。</div>
+    <div class="status" id="guest-status"></div>
+  </section>
+
+  <section class="card">
     <h2>3. 识别 / 问答</h2>
     <div class="modes">
       <button id="mode-remember" class="active">Remember（识别+记）</button>
@@ -310,6 +320,51 @@ async function loadSpeakers() {
   }
 }
 $("refresh-speakers").onclick = loadSpeakers;
+
+/* ---------- 待认领访客 ---------- */
+async function loadGuests() {
+  try {
+    const r = await api("/api/guests");
+    $("guests").innerHTML = r.count === 0
+      ? '<span class="hint">暂无待认领访客。</span>'
+      : r.guests.map(g =>
+          '<div class="speaker"><span>' + escapeHtml(g.guest_id) +
+          '<span class="tag">' + g.utterance_count + ' 句暂存</span>' +
+          '<div class="hint">' + (g.utterances || []).map(u =>
+            escapeHtml(u.text)).join(" / ") + '</div></span>' +
+          '<span><button data-claim="' + escapeHtml(g.guest_id) +
+          '">认领</button> <button class="danger" data-guest-del="' +
+          escapeHtml(g.guest_id) + '">删除</button></span></div>'
+        ).join("");
+    document.querySelectorAll("[data-claim]").forEach(btn =>
+      btn.onclick = async () => {
+        const sid = prompt("认领为 speaker_id（已存在则追加参考音）：");
+        if (!sid) return;
+        const name = prompt("显示名（可留空）：", sid) || sid;
+        const write = confirm("把暂存文本写入 EverOS 长期记忆？");
+        try {
+          const r = await api("/api/guests/" +
+            encodeURIComponent(btn.dataset.claim) + "/claim",
+            { method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ speaker_id: sid, name: name,
+                                     write_memory: write }) });
+          setStatus("guest-status", "已认领为 " + r.speaker_id +
+            (r.memory ? "，写入记忆 " + r.memory.written + " 条" : ""), "ok");
+          loadGuests(); loadSpeakers();
+        } catch (e) { setStatus("guest-status", "认领失败：" + e.message, "bad"); }
+      });
+    document.querySelectorAll("[data-guest-del]").forEach(btn =>
+      btn.onclick = async () => {
+        if (!confirm("删除访客 " + btn.dataset.guestDel + "？暂存文本一并删除。")) return;
+        try { await api("/api/guests/" + encodeURIComponent(btn.dataset.guestDel),
+                        { method: "DELETE" }); loadGuests(); }
+        catch (e) { setStatus("guest-status", "删除失败：" + e.message, "bad"); }
+      });
+  } catch (e) {
+    $("guests").innerHTML = '<span class="bad">加载失败：' + escapeHtml(e.message) + "</span>";
+  }
+}
+$("refresh-guests").onclick = loadGuests;
 function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g,
     c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -515,6 +570,7 @@ api("/health").then(h => {
     (h.reply_llm_configured ? "LLM 综合回复已配置" : "回复为摘要拼接");
 }).catch(e => { $("health").textContent = "服务连接失败：" + e.message; });
 loadSpeakers();
+loadGuests();
 </script>
 </body>
 </html>

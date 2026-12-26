@@ -8,6 +8,15 @@
 - REPLY_API_KEY 只从环境变量读，不记录、不进日志。
 
 无记忆命中时统一回复「我还没有这条记忆」，与官方行为一致。
+
+证据硬门控（2026-12-26 P0）：EverOS hybrid search 对无命中问题也会
+返回低分依据，此前拒答只能靠 LLM 自觉。校准数据（真实全链路实测
+results/real_test_ask）：命中问题 top 相关度 0.318 / 0.626 / 0.933，
+无命中问题（护照号码）top 仅 0.063、次条 0.041。门控线取 0.15：
+top 低于线直接拒答、不调 LLM（answer_source="gated"）；过线时低于
+线的依据条目也不进 LLM 提示词/摘要。无 score 的依据无法门控、保留
+（EverOS get 路径可能无分）。线可用 ASK_MIN_EVIDENCE_SCORE 覆盖；
+样本仅 4 问，换记忆规模/检索方法后须复核。
 """
 import json
 import os
@@ -16,6 +25,26 @@ import urllib.error
 import urllib.request
 
 NO_MEMORY_ANSWER = "我还没有这条记忆。"
+
+# Evidence hard gate: see module docstring for calibration data.
+DEFAULT_MIN_EVIDENCE_SCORE = 0.15
+
+
+def gate_evidence(evidence, min_score=None):
+    """相关度硬门控 -> (kept, gated_out_count, top_score).
+
+    Scored entries below min_score are dropped; unscored entries are
+    kept (cannot judge). top_score is the max scored value or None.
+    """
+    if min_score is None:
+        min_score = DEFAULT_MIN_EVIDENCE_SCORE
+    scored = [e["score"] for e in evidence
+              if isinstance(e.get("score"), (int, float))]
+    top = max(scored) if scored else None
+    kept = [e for e in evidence
+            if not isinstance(e.get("score"), (int, float))
+            or e["score"] >= min_score]
+    return kept, len(evidence) - len(kept), top
 
 _TEXT_KEYS = ("episode", "summary", "content", "subject", "text")
 _TIME_KEYS = ("timestamp", "created_at", "time", "start_time", "date")
@@ -153,10 +182,17 @@ class LLMReplyClient:
 
 
 def build_answer(question, evidence, llm_client=None,
-                 previous_question=None, speaker_name=None):
-    """返回 (answer, source)；source ∈ llm | summary | none。"""
+                 previous_question=None, speaker_name=None,
+                 min_evidence_score=None):
+    """返回 (answer, source)；source ∈ llm | summary | none | gated。
+
+    gated = 有依据但全部低于相关度门控线，直接拒答、不调 LLM。
+    """
     if not evidence:
         return NO_MEMORY_ANSWER, "none"
+    evidence, gated_out, _top = gate_evidence(evidence, min_evidence_score)
+    if not evidence:
+        return NO_MEMORY_ANSWER, "gated"
     if llm_client is not None:
         started = time.time()
         answer = llm_client.generate(question, evidence,

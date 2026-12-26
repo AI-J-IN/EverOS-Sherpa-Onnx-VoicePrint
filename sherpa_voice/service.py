@@ -55,14 +55,16 @@ import numpy as np
 import soundfile as sf
 
 from . import __version__
-from .audio_utils import SR, write_audio
+from .audio_utils import SR, load_audio, write_audio
+from .guests import GuestStore
 from .config import Config
 from .engine import Engine
 from .orchestrator import Orchestrator
 from .quality import check_enrollment
 from .registry import Registry
 from .everos_adapter import EverOSAdapter, EverOSError
-from .replies import LLMReplyClient, build_answer, extract_evidence
+from .replies import (DEFAULT_MIN_EVIDENCE_SCORE, LLMReplyClient,
+                      build_answer, extract_evidence, gate_evidence)
 
 PKG_DIR = Path(__file__).resolve().parent
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
@@ -100,6 +102,10 @@ class ServiceConfig:
     reply_api_key: str = None         # REPLY_API_KEY (env only, never logged)
     reply_mock: bool = False          # test only: canned LLM reply
     reply_mock_fail: bool = False     # test only: LLM always fails -> fallback
+    ask_min_evidence_score: float = DEFAULT_MIN_EVIDENCE_SCORE  # hard gate
+    guests_path: Path = None          # None = data_dir/guests.json
+    guest_match_threshold: float = 0.55  # unknown->existing guest merge line
+    guest_min_duration_s: float = 2.0    # shorter: embedding too unreliable
     web_dir: Path = None              # demo page dir; None = auto-detect
 
     @classmethod
@@ -129,6 +135,10 @@ class ServiceConfig:
         cfg.reply_api_key = env.get("REPLY_API_KEY") or None
         cfg.reply_mock = truthy(env.get("SHERPA_VOICE_REPLY_MOCK", ""))
         cfg.reply_mock_fail = truthy(env.get("SHERPA_VOICE_REPLY_MOCK_FAIL", ""))
+        if env.get("ASK_MIN_EVIDENCE_SCORE"):
+            cfg.ask_min_evidence_score = float(env["ASK_MIN_EVIDENCE_SCORE"])
+        if env.get("SHERPA_VOICE_GUESTS"):
+            cfg.guests_path = Path(env["SHERPA_VOICE_GUESTS"])
         if env.get("SHERPA_VOICE_WEB_DIR"):
             cfg.web_dir = Path(env["SHERPA_VOICE_WEB_DIR"])
         return cfg
@@ -282,6 +292,9 @@ class VoiceService:
         self.registry = registry or Registry(self.cfg.registry_path)
         self.orch = Orchestrator(self.engine, self.registry, cfg=orch_cfg,
                                  log_path=self.cfg.log_path)
+        self.guests = GuestStore(self.cfg.guests_path
+                                 or self.cfg.data_dir / "guests.json")
+        self._guest_count = len(self.guests.guests)  # health, lock-free
         self.everos_adapter = everos_adapter  # injectable for tests
         self._everos_calls = []               # mock-mode call log (tests)
         self.started_at = time.time()
@@ -388,6 +401,13 @@ class VoiceService:
                 if url.endswith(("/search", "/get")):
                     uid = payload.get("user_id", "?")
                     q = payload.get("query", "")
+                    if "护照" in q:
+                        # no-hit shape: low-score evidence only, for the
+                        # Ask hard-gate smoke assertion
+                        return 200, {"data": {"episodes": [
+                            {"episode": f"{uid} 的记忆：空调偏好二十一度（mock）",
+                             "timestamp": 1766707200000, "score": 0.06},
+                        ], "query_echo": q}}
                     return 200, {"data": {"episodes": [
                         {"episode": f"{uid} 的记忆：空调偏好二十一度，"
                                     f"负责安卓崩溃率跟进（mock）",
@@ -463,6 +483,184 @@ class VoiceService:
         summary["sessions"] = sorted(sessions_used)
         return summary
 
+    # -- guests: unknown speakers stashed for later claim ------------------
+    def _capture_guests(self, shaped_segments, samples):
+        """Stash single-unknown-track segments as guest records.
+
+        Only visitor/single_degraded segments whose every track is
+        unknown: a degraded segment that also has a verified track may
+        carry that speaker's words in the unknown track, so it is never
+        stashed. Guests never write/search memory before claim.
+        Annotates the track with guest_id; returns captured guest ids.
+        Caller must hold the state lock (inside _run_gated)."""
+        captured = []
+        for seg in shaped_segments:
+            tracks = seg["tracks"]
+            if seg["path"] not in ("visitor", "single_degraded"):
+                continue
+            if len(tracks) != 1 or tracks[0]["speaker_id"]:
+                continue
+            tr = tracks[0]
+            text = (tr["text"] or "").strip()
+            duration = seg["duration_s"]
+            if duration < self.cfg.guest_min_duration_s or len(text) < 2:
+                continue
+            start = int(seg["start_s"] * SR)
+            end = int(seg["end_s"] * SR)
+            clip = np.ascontiguousarray(samples[start:end], dtype=np.float32)
+            if len(clip) < int(self.cfg.guest_min_duration_s * SR):
+                continue
+            emb, _ = self.engine.embedding(clip, SR)
+            guest_id, score = self.guests.find_match(
+                emb, self.cfg.guest_match_threshold)
+            created = False
+            if guest_id is None:
+                guest_dir = self.cfg.data_dir / "guests"
+                guest_dir.mkdir(parents=True, exist_ok=True)
+                # placeholder name; renamed once the id exists
+                tmp = guest_dir / f".{uuid.uuid4().hex[:8]}.tmp.wav"
+                write_audio(tmp, clip, SR)
+                guest_id = self.guests.create(
+                    emb, tmp, quality=check_enrollment(clip, SR))
+                if guest_id is None:  # guest cap reached
+                    tmp.unlink(missing_ok=True)
+                    continue
+                ref_path = guest_dir / f"{guest_id}.wav"
+                tmp.replace(ref_path)
+                self.guests.guests[guest_id]["reference_path"] = str(ref_path)
+                created = True
+            self.guests.add_utterance(guest_id, text, duration,
+                                      embedding=emb)
+            self._guest_count = len(self.guests.guests)
+            tr["guest_id"] = guest_id
+            tr["guest_created"] = created
+            tr["guest_match_score"] = score
+            captured.append(guest_id)
+        return captured
+
+    def list_guests(self):
+        with self._state_lock:
+            guests = [GuestStore.public(gid, rec)
+                      for gid, rec in sorted(self.guests.guests.items())]
+        return {"guests": guests, "count": len(guests)}
+
+    def delete_guest(self, guest_id):
+        def do_delete():
+            rec = self.guests.remove(guest_id)
+            if rec is None:
+                raise ApiError(404, "guest_not_found",
+                               f"guest_id {guest_id} 不存在")
+            self._guest_count = len(self.guests.guests)
+            ref = Path(rec.get("reference_path") or "")
+            removed = False
+            try:
+                if ref.parent.resolve() == \
+                        (self.cfg.data_dir / "guests").resolve() \
+                        and ref.exists():
+                    ref.unlink()
+                    removed = True
+            except OSError:
+                pass
+            return {"deleted": True, "guest_id": guest_id,
+                    "reference_file_removed": removed}
+        return self._run_gated(do_delete)
+
+    def claim_guest(self, guest_id, fields):
+        """Bind a guest to a speaker_id (new, or append reference to an
+        existing speaker); optionally write stashed transcripts to
+        EverOS (write_memory=true; utterances <3s stay unwritten per
+        the short-utterance policy). Guest record is removed either
+        way; stashed texts are returned so nothing is silently lost."""
+        fields = fields or {}
+        speaker_id = str(fields.get("speaker_id") or "").strip()
+        if not SPEAKER_ID_RE.match(speaker_id):
+            raise ApiError(400, "bad_speaker_id",
+                           "speaker_id 需为 1–64 位字母/数字/._- 且以字母或数字开头")
+        name = str(fields.get("name") or speaker_id).strip()[:100]
+        sex = str(fields.get("sex") or "").strip().lower() or None
+        if sex not in ALLOWED_SEX:
+            raise ApiError(400, "bad_sex", "sex 只能是 male/female/other/unknown")
+        write_memory = fields.get("write_memory") in (True, "true", "1")
+        strategy = str(fields.get("session_strategy") or "per_user").strip()
+        if strategy not in ("per_user", "shared"):
+            raise ApiError(400, "bad_session_strategy",
+                           "session_strategy 只能是 per_user 或 shared")
+
+        def do_claim():
+            rec = self.guests.guests.get(guest_id)
+            if rec is None:
+                raise ApiError(404, "guest_not_found",
+                               f"guest_id {guest_id} 不存在")
+            samples, sr = load_audio(rec["reference_path"])
+            quality = check_enrollment(samples, sr)
+            existed = speaker_id in self.registry.speakers
+            ref_dir = self.cfg.data_dir / "references"
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            ref_path = (ref_dir / f"{speaker_id}__{uuid.uuid4().hex[:8]}.wav"
+                        if existed else ref_dir / f"{speaker_id}.wav")
+            write_audio(ref_path, samples, sr)
+            self.engine.evict_denoiser(speaker_id)
+            result = self.registry.register_samples(
+                self.engine, speaker_id, samples, sr, ref_path,
+                sex=sex, display_name=name, quality=quality,
+                append=existed)
+            self._speaker_count = len(self.registry.speakers)
+            utterances = list(rec.get("utterances") or [])
+            memory = None
+            if write_memory:
+                adapter = self._get_everos_adapter()
+                session_id = (str(fields.get("session_id") or "").strip()
+                              or f"sherpa-shared-{uuid.uuid4().hex[:8]}") \
+                    if strategy == "shared" else f"sherpa-{speaker_id}"
+                memory = {"requested": True,
+                          "enabled": adapter is not None,
+                          "session_strategy": strategy,
+                          "session_id": session_id,
+                          "written": 0, "skipped": 0, "errors": []}
+                if adapter is None:
+                    memory["reason"] = "EVEROS_API_KEY 未设置，暂存文本未写入"
+                else:
+                    for utt in utterances:
+                        if utt.get("duration_s", 0) < 3.0:
+                            memory["skipped"] += 1
+                            continue
+                        try:
+                            res = adapter.write_utterance(
+                                speaker_id, utt["text"], True, session_id,
+                                sender_name=name)
+                            if res["written"]:
+                                memory["written"] += 1
+                            else:
+                                memory["skipped"] += 1
+                        except EverOSError as e:
+                            memory["errors"].append(str(e))
+                    if memory["written"]:
+                        try:
+                            adapter.flush(session_id)
+                        except EverOSError as e:
+                            memory["errors"].append(f"flush: {e}")
+            self.guests.remove(guest_id)
+            self._guest_count = len(self.guests.guests)
+            guest_ref = Path(rec.get("reference_path") or "")
+            try:
+                if guest_ref.parent.resolve() == \
+                        (self.cfg.data_dir / "guests").resolve() \
+                        and guest_ref.exists():
+                    guest_ref.unlink()
+            except OSError:
+                pass
+            return {"claimed": True, "guest_id": guest_id,
+                    "speaker_id": speaker_id,
+                    "created_speaker": not existed,
+                    "appended_reference": bool(result.get("appended")),
+                    "reference_count": result.get("reference_count", 1),
+                    "speaker": self._speaker_public(
+                        speaker_id, self.registry.speakers[speaker_id]),
+                    "quality": quality,
+                    "utterances": utterances,
+                    "memory": memory}
+        return self._run_gated(do_claim)
+
     # -- endpoints -----------------------------------------------------------
     def health(self):
         return {
@@ -477,6 +675,7 @@ class VoiceService:
                            self.orch.cfg.silero_vad_model).exists()
                        else "energy-fallback"},
             "registered_speakers": self._speaker_count,
+            "pending_guests": self._guest_count,
             "parallel_workers": self.orch.cfg.parallel_workers,
             "auth_enabled": bool(self.cfg.token),
             "everos_write_configured": bool(self.cfg.everos_api_key
@@ -597,6 +796,7 @@ class VoiceService:
         def do():
             self._require_speakers()
             seg = self._shape_segment(self.orch.process_segment(samples, SR))
+            self._capture_guests([seg], samples)
             memory = self._write_memory([seg], fields or {})
             if memory is not None:
                 seg["memory"] = memory
@@ -611,6 +811,7 @@ class VoiceService:
             self._require_speakers()
             result = self.orch.process_long(samples, SR)
             segments = [self._shape_segment(s) for s in result["segments"]]
+            self._capture_guests(segments, samples)
             speakers = {}
             for seg in segments:
                 for tr in seg["tracks"]:
@@ -728,16 +929,23 @@ class VoiceService:
                                            method="hybrid", top_k=5)
         except EverOSError as e:
             raise ApiError(502, "everos_error", f"EverOS 检索失败：{e}")
-        evidence = extract_evidence(result)
+        raw_evidence = extract_evidence(result)
+        evidence, gated_out, top_score = gate_evidence(
+            raw_evidence, self.cfg.ask_min_evidence_score)
         answer, source = build_answer(
-            question, evidence, llm_client=self._get_llm_client(),
-            previous_question=previous, speaker_name=name)
+            question, raw_evidence, llm_client=self._get_llm_client(),
+            previous_question=previous, speaker_name=name,
+            min_evidence_score=self.cfg.ask_min_evidence_score)
         return {"enabled": True, "refused": False,
                 "speaker_id": speaker_id, "name": name,
                 "question": question,
                 "previous_question": previous,
                 "answer": answer, "answer_source": source,
                 "evidence": evidence,
+                "evidence_gate": {
+                    "min_score": self.cfg.ask_min_evidence_score,
+                    "top_score": top_score, "kept": len(evidence),
+                    "gated_out": gated_out},
                 "search_elapsed_s": result.get("elapsed_s"),
                 "recognition": recognition}
 
@@ -937,6 +1145,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/speakers" and method == "GET":
             return 200, svc.list_speakers()
+        if path == "/api/guests" and method == "GET":
+            return 200, svc.list_guests()
+        if path.startswith("/api/guests/") and method == "DELETE":
+            guest_id = unquote(path[len("/api/guests/"):])
+            if "/" in guest_id or not guest_id:
+                raise ApiError(404, "not_found", f"未知路径 {path}")
+            return 200, svc.delete_guest(guest_id)
+        if path.startswith("/api/guests/") and path.endswith("/claim") \
+                and method == "POST":
+            guest_id = unquote(path[len("/api/guests/"):-len("/claim")])
+            if "/" in guest_id or not guest_id:
+                raise ApiError(404, "not_found", f"未知路径 {path}")
+            return 200, svc.claim_guest(
+                guest_id, self._read_json_fields(small))
         if path.startswith("/api/speakers/") and method == "DELETE":
             speaker_id = unquote(path[len("/api/speakers/"):])
             if "/" in speaker_id or not speaker_id:

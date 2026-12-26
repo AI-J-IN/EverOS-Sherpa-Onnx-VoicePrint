@@ -21,7 +21,8 @@ for _cand in (Path(__file__).resolve().parents[1],
         sys.path.insert(0, str(_cand))
         break
 from replies import (  # noqa: E402
-    LLMReplyClient, build_answer, extract_evidence, NO_MEMORY_ANSWER)
+    LLMReplyClient, build_answer, extract_evidence, gate_evidence,
+    NO_MEMORY_ANSWER)
 
 FAILURES = []
 SEEN = {}
@@ -104,6 +105,28 @@ def main():
                                   llm_client=client)
     check("no evidence no llm", source == "none"
           and answer == NO_MEMORY_ANSWER, f"source={source}")
+
+    # hard gate: all evidence below 0.15 -> gated refusal, LLM untouched
+    SEEN.clear()
+    low = [{"text": "空调偏好二十一度", "timestamp": 1, "score": 0.063},
+           {"text": "负责崩溃率", "timestamp": 2, "score": 0.041}]
+    answer, source = build_answer("我的护照号码是多少？", low,
+                                  llm_client=client)
+    check("evidence hard gate", source == "gated"
+          and answer == NO_MEMORY_ANSWER and "prompt" not in SEEN,
+          f"source={source}")
+    kept, gated_out, top = gate_evidence(
+        [{"text": "a", "score": 0.626}, {"text": "b", "score": 0.045},
+         {"text": "c", "score": None}])
+    check("gate filters low, keeps unscored",
+          [e["text"] for e in kept] == ["a", "c"] and gated_out == 1
+          and top == 0.626, f"kept={kept} gated_out={gated_out}")
+    answer, source = build_answer(
+        "我空调喜欢多少度？",
+        [{"text": "空调偏好二十一度", "timestamp": 1, "score": 0.318}],
+        llm_client=None)
+    check("hit above gate passes", source == "summary"
+          and "二十一度" in answer, f"source={source}")
 
     ev = extract_evidence({"data": {"episodes": [
         {"episode": "事实一", "timestamp": 111, "score": 0.9,

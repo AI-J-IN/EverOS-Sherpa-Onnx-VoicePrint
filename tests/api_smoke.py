@@ -2,9 +2,9 @@
 """End-to-end API smoke test against a running sherpa_voice service.
 
 Assumes a FRESH registry (visitor case needs Maya unregistered), e.g.:
-  SHERPA_VOICE_TOKEN=test-token scripts/run_service.sh --port 18766 \
+  SHERPA_VOICE_TOKEN=test-token sherpa_voice/run_service.sh --port 18766 \
       --registry /tmp/api_registry.json --data-dir /tmp/api_data --log off
-  .venv/bin/python tests/api_smoke.py \
+  .venv/bin/python sherpa_voice/tests/api_smoke.py \
       --base http://127.0.0.1:18766 --token test-token
 
 Registers A/B, then: health, quality gate reject, solo, dual mix,
@@ -22,7 +22,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parents[1]
+BASE = Path(__file__).resolve().parents[2]
 FAILURES = []
 
 
@@ -158,9 +158,11 @@ def main():
 
     st, r, dt = c.upload("/api/utterance", {},
                          BASE / "demo_wav/voxlock-v1-room-maya.wav")
+    tr = r["tracks"][0] if r.get("tracks") else {}
     check("visitor", st == 200 and r["path"] == "visitor"
-          and not r["memory_eligible"],
-          f"{st} {dt:.2f}s raw={r.get('raw_scores')}")
+          and not r["memory_eligible"] and tr.get("guest_id"),
+          f"{st} {dt:.2f}s raw={r.get('raw_scores')} "
+          f"guest={tr.get('guest_id')}")
 
     st, r, dt = c.upload("/api/process_long", {},
                          BASE / "results/four_person/audio/mix4_staggered.wav")
@@ -223,6 +225,15 @@ def main():
         check("ask follow-up context (mock)", st == 200
               and r.get("previous_question") == "我空调喜欢多少度？"
               and r.get("answer"), f"{st} {dt:.2f}s")
+        payload = json.dumps({"speaker_id": "apiA",
+                              "question": "我的护照号码是多少？"}).encode()
+        st, r, dt = c.call("POST", "/api/ask", payload, "application/json")
+        check("ask evidence hard gate (mock)", st == 200
+              and r.get("answer_source") == "gated"
+              and r.get("answer") == "我还没有这条记忆。"
+              and not r.get("evidence")
+              and (r.get("evidence_gate") or {}).get("gated_out") == 1,
+              f"{st} {dt:.2f}s gate={r.get('evidence_gate')}")
     else:
         check("ask disabled without key", st == 200
               and r.get("enabled") is False and r.get("answer") is None,
@@ -267,6 +278,50 @@ def main():
     st, r, dt = c.call("POST", "/api/handoff", payload, "application/json")
     check("handoff empty 400", st == 400, f"{st}")
 
+    # Guests: visitor utterances above were stashed; claim binds them
+    st, r, dt = c.call("GET", "/api/guests")
+    guests = r.get("guests") or []
+    check("list guests", st == 200 and len(guests) == 1
+          and guests[0]["utterance_count"] >= 1
+          and "embedding" not in guests[0],
+          f"{st} guests={[(g['guest_id'], g['utterance_count']) for g in guests]}")
+    guest_id = guests[0]["guest_id"] if guests else "guest-none"
+    payload = json.dumps({"speaker_id": "apiMaya", "name": "Maya",
+                          "sex": "female", "write_memory": True}).encode()
+    st, r, dt = c.call("POST", f"/api/guests/{guest_id}/claim",
+                       payload, "application/json")
+    mem = r.get("memory") or {}
+    check("claim guest new speaker", st == 200 and r.get("claimed")
+          and r.get("created_speaker") and r.get("utterances")
+          and (mem.get("written", 0) >= 1 if mem.get("enabled")
+               else mem.get("enabled") is False),
+          f"{st} {dt:.2f}s memory={mem}")
+    st, r, dt = c.call("GET", "/api/guests")
+    check("guest gone after claim", st == 200 and r.get("count") == 0,
+          f"{st} count={r.get('count')}")
+    st, r, dt = c.call("POST", f"/api/guests/{guest_id}/claim",
+                       payload, "application/json")
+    check("claim missing guest 404", st == 404, f"{st}")
+    # claimed speaker is now recognized (no longer a visitor)
+    st, r, dt = c.upload("/api/utterance", {},
+                         BASE / "demo_wav/voxlock-v1-room-maya.wav")
+    tr = r["tracks"][0] if r.get("tracks") else {}
+    check("claimed speaker recognized", st == 200
+          and tr.get("speaker_id") == "apiMaya",
+          f"{st} {dt:.2f}s path={r.get('path')} track={tr.get('speaker_id')}")
+    # delete-guest path with a fresh stranger
+    st, r, dt = c.upload("/api/utterance", {},
+                         BASE / "audio_v2/aishell_S0739_stranger.wav")
+    tr = r["tracks"][0] if r.get("tracks") else {}
+    stranger_guest = tr.get("guest_id")
+    check("stranger stashed as guest", st == 200 and bool(stranger_guest),
+          f"{st} path={r.get('path')} guest={stranger_guest}")
+    if stranger_guest:
+        st, r, dt = c.call("DELETE", f"/api/guests/{stranger_guest}")
+        check("delete guest", st == 200 and r.get("deleted"), f"{st}")
+        st, r, dt = c.call("DELETE", f"/api/guests/{stranger_guest}")
+        check("delete missing guest 404", st == 404, f"{st}")
+
     body, ctype = multipart({}, "audio", "big.wav", b"\0" * 11_000_000)
     st, r, dt = c.call("POST", "/api/utterance", body, ctype)
     check("oversize 413", st == 413, f"{st} code={r['error']['code']}")
@@ -275,7 +330,7 @@ def main():
     st, r, dt = c.call("POST", "/api/utterance", body, ctype)
     check("bad format 415", st == 415, f"{st} code={r['error']['code']}")
 
-    for sid in ("apiA", "apiB"):
+    for sid in ("apiA", "apiB", "apiMaya"):
         st, r, dt = c.call("DELETE", f"/api/speakers/{sid}")
         check(f"delete {sid}", st == 200 and r["deleted"]
               and r.get("reference_files_removed", 0) >= (2 if sid == "apiA" else 1),
