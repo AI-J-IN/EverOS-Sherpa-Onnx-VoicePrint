@@ -7,6 +7,19 @@
 
 ### 新增
 
+- **Opus 32kbps 压缩上传**：演示页录音改 `MediaRecorder`
+  `audio/webm;codecs=opus`（或 ogg）32kbps 直传，不支持 Opus 的
+  浏览器回退转 WAV；服务端 `decode_audio` 对 libsndfile 解不了的
+  WebM/Opus 走 ffmpeg 管道解码（固定参数、无 shell、输出按时长
+  上限截断；无 ffmpeg 返回 415 并说明），WAV 等原格式兼容不变。
+  动机：公网隧道上行约 15–20KB/s 时 WAV 上传占总耗时 83%。
+  实测：Opus 32k 体积比 0.125–0.135，单人 5/5、声纹分
+  0.854→0.847、转写不变，双人拆轨 7/8 与 WAV 一致
+  （24k/16k 双人掉人，故定 32k）；api_smoke 新增 WebM/Opus
+  单人+双人上传用例全过。
+
+### 新增
+
 - **演示页升级（可信感可视化）**：`web/index.html` 原生零依赖重做——
   录音实时波形条（Web Audio analyser + 时长/音量指示）、说话人卡片
   （头像色块、声纹分数条、已入队列/可入记忆/降级/访客/污染拦截徽章

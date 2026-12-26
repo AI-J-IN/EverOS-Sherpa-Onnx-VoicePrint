@@ -482,7 +482,13 @@ async function toggleRecord(button, onDone) {
   stopSpeaking();  // 开口即打断朗读
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   chunks = []; recTarget = { button, onDone, stream };
-  recorder = new MediaRecorder(stream);
+  // 32kbps Opus 直传（体积约 WAV 的 1/8，实测声纹/转写无损）；
+  // 不支持 Opus 的浏览器回退默认录制 + 转 WAV 上传。
+  const opusMime = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus"]
+    .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  recorder = opusMime
+    ? new MediaRecorder(stream, { mimeType: opusMime, audioBitsPerSecond: 32000 })
+    : new MediaRecorder(stream);
   recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   recorder.onstop = async () => {
     stream.getTracks().forEach(t => t.stop());
@@ -491,8 +497,11 @@ async function toggleRecord(button, onDone) {
     button.classList.remove("recording");
     try {
       const blob = new Blob(chunks, { type: recorder.mimeType });
-      const wav = await blobToWav16k(blob);
-      await onDone(wav);
+      if (/opus/.test(recorder.mimeType || "")) {
+        await onDone(blob);  // Opus 原样上传，服务端 ffmpeg 解码
+      } else {
+        await onDone(await blobToWav16k(blob));
+      }
     } catch (e) { onDone(null, e); }
   };
   button.dataset.label = button.textContent;
@@ -523,6 +532,12 @@ async function blobToWav16k(blob) {
   }
   return new Blob([out.buffer], { type: "audio/wav" });
 }
+function audioFilename(blob, base) {
+  const t = (blob && blob.type) || "";
+  const ext = /webm/.test(t) ? "webm" : /ogg/.test(t) ? "ogg"
+    : /mp4|m4a/.test(t) ? "m4a" : /mpeg|mp3/.test(t) ? "mp3" : "wav";
+  return base + "." + ext;
+}
 function preview(audioId, blob) {
   const el = $(audioId);
   el.src = URL.createObjectURL(blob); el.hidden = false;
@@ -535,7 +550,7 @@ async function doRegister(blob, append) {
   preview("reg-audio", blob);
   setStatus("reg-status", "注册中…");
   const form = new FormData();
-  form.append("audio", blob, "enroll.wav");
+  form.append("audio", blob, audioFilename(blob, "enroll"));
   form.append("speaker_id", id);
   form.append("name", $("reg-name").value.trim() || id);
   if ($("reg-sex").value) form.append("sex", $("reg-sex").value);
@@ -797,7 +812,7 @@ async function doUtterance(blob, long) {
   setStatus("utt-status", "识别中…（双人叠音约需数秒）");
   $("result").innerHTML = "";
   const form = new FormData();
-  form.append("audio", blob, "utterance.wav");
+  form.append("audio", blob, audioFilename(blob, "utterance"));
   if ($("write-memory").checked) {
     form.append("write_memory", "true");
     form.append("session_strategy", $("session-strategy").value);
@@ -952,7 +967,7 @@ async function doAskAudio(blob) {
   stopSpeaking();  // 开口提问即打断朗读
   setStatus("ask-status", "识别说话人并检索记忆…");
   const form = new FormData();
-  form.append("audio", blob, "question.wav");
+  form.append("audio", blob, audioFilename(blob, "question"));
   const prev = followUpPrevious(null, "");
   if (prev) form.append("previous_question", prev);
   try {

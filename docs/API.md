@@ -36,16 +36,19 @@ write_memory 开关与 session 策略；Remember/Ask 模式切换、Ask 录音/�
 Ask 答案卡（依据标注本地缓存/EverOS 来源、相关度条、门控拒答状态）、
 顶部健康状态徽章；深色响应式布局，全部原有功能保留。页面本身公开（不含数据），`/api/*`
 仍按 token 鉴权；页面里可填 Bearer token（存 sessionStorage）。
-麦克风录音需通过 localhost 或 https 打开（浏览器限制），录音在浏览器端
-转 16kHz WAV 后上传。
+麦克风录音需通过 localhost 或 https 打开（浏览器限制），录音以 32kbps Opus（WebM/OGG）直传，体积约 WAV 的 1/8；
+浏览器不支持 Opus 时回退转 16kHz WAV 上传。
 
 ## 通用约定
 
 - 音频入参（主）：`multipart/form-data`，文件字段名 `audio`。
   备选：`application/json`，`{"audio_base64": "...", ...其他字段}`。
-- 音频格式：WAV/FLAC/OGG/MP3（libsndfile 解码），多声道自动混为单声道，
-  8000–48000Hz 自动重采样到 16kHz。**推荐直接传 16kHz 单声道 WAV**，
-  重采样是窗函数 sinc 低通+线性插值，质量不如原生 16k。
+- 音频格式：WAV/FLAC/OGG/MP3（libsndfile 解码）；WebM/Opus 经服务端
+  ffmpeg 管道解码（libsndfile 不支持 WebM 容器，OGG/Opus 可直解；
+  无 ffmpeg 时 WebM 返回 415）。多声道自动混为单声道，
+  8000–48000Hz 自动重采样到 16kHz。演示页录音默认 32kbps Opus
+  （实测单人声纹分仅降 0.006、转写不变、双人拆轨与 WAV 一致，
+  体积约 1/8）；文件上传仍推荐 16kHz 单声道 WAV。
 - 上限：register/quality/utterance 请求体 ≤10MB、process_long ≤50MB；
   时长 register ≤60s、utterance ≤30s（更长用 process_long）、
   process_long ≤600s。超限 413。

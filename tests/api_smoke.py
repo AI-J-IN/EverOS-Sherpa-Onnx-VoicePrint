@@ -17,6 +17,8 @@ import base64
 import io
 import wave
 import json
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -177,6 +179,28 @@ def main():
     tr = r["tracks"][0] if r.get("tracks") else {}
     check("base64 utterance", st == 200 and tr.get("speaker_id") == "apiB",
           f"{st} {dt:.2f}s text={tr.get('text')}")
+
+    # WebM/Opus 32kbps upload (demo page recording format): server
+    # decodes via ffmpeg pipe; volume ~1/8 of WAV, recognition intact.
+    if shutil.which("ffmpeg"):
+        for src, want in [("aishell/B_test.wav", ["apiB"]),
+                          ("aishell/mix_AB_0dB.wav", ["apiA", "apiB"])]:
+            wav = (BASE / src).read_bytes()
+            webm = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", "pipe:0", "-c:a", "libopus",
+                 "-b:a", "32k", "-ac", "1", "-ar", "16000",
+                 "-f", "webm", "pipe:1"],
+                input=wav, capture_output=True).stdout
+            body, ctype = multipart({}, "audio", "utterance.webm", webm)
+            st, r, dt = c.call("POST", "/api/utterance", body, ctype)
+            got = sorted(t["speaker_id"] for t in r.get("tracks", []))
+            check(f"webm/opus 32k utterance {src}",
+                  st == 200 and got == want
+                  and len(webm) < len(wav) / 4,
+                  f"{st} {dt:.2f}s tracks={got} webm={len(webm)}B "
+                  f"wav={len(wav)}B ratio={len(webm)/len(wav):.3f}")
+    else:
+        print("SKIP webm/opus utterance (no ffmpeg)")
 
     st, r, dt = c.upload("/api/utterance", {},
                          BASE / "demo_wav/voxlock-v1-room-maya.wav")

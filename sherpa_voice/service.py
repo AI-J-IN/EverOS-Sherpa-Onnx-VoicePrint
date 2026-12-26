@@ -27,10 +27,11 @@ register/delete can never mutate the speaker table mid-orchestration;
  /health reads cached counters and never blocks on it.
 
 Audio input: multipart/form-data file field `audio` (primary) or JSON
-{"audio_base64": "..."} (secondary). WAV/FLAC/OGG/MP3 via libsndfile,
-downmixed to mono, resampled to 16kHz (windowed-sinc lowpass + linear
-interp; 16kHz WAV remains the recommended input). Size and duration are
-capped per endpoint.
+{"audio_base64": "..."} (secondary). WAV/FLAC/OGG/MP3 via libsndfile;
+WebM/Opus (browser MediaRecorder, demo page records 32kbps Opus) via an
+ffmpeg pipe when ffmpeg is on PATH (libsndfile cannot read the WebM
+container; OGG/Opus works via libsndfile directly). Downmixed to mono,
+resampled to 16kHz. Size and duration are capped per endpoint.
 """
 import argparse
 import base64
@@ -40,7 +41,9 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -197,13 +200,52 @@ def resample_to_16k(samples, sr):
     return np.interp(idx, np.arange(len(x)), x).astype(np.float32)
 
 
+def _decode_via_ffmpeg(data, max_duration_s, what):
+    """WebM/Opus (and anything else libsndfile rejects) -> 16k mono via
+    an ffmpeg pipe. Returns (samples, meta) or None if ffmpeg is absent
+    or cannot decode. Fixed argv, no shell; output capped by duration."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    # cap decoded bytes at max_duration (+2s slack) of f32le 16k mono
+    cap = int((max_duration_s + 2) * SR) * 4
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", "pipe:0", "-vn", "-ac", "1",
+             "-ar", str(SR), "-f", "f32le", "pipe:1"],
+            input=data, capture_output=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    raw = proc.stdout[:cap]
+    mono = np.frombuffer(raw[:len(raw) // 4 * 4], dtype="<f4").copy()
+    if len(mono) == 0:
+        return None
+    duration = len(mono) / SR
+    if duration > max_duration_s:
+        raise ApiError(413, "audio_too_long",
+                       f"{what} 时长 {duration:.1f}s 超过上限 {max_duration_s}s")
+    if not np.all(np.isfinite(mono)):
+        raise ApiError(422, "invalid_audio", "音频包含 NaN/Inf 样本")
+    fmt = "WEBM" if data[:4] == b"\x1a\x45\xdf\xa3" else "FFMPEG"
+    meta = {"format": fmt, "original_sample_rate": SR, "channels": 1,
+            "duration_s": round(duration, 3), "resampled_to_16k": False,
+            "decoded_via": "ffmpeg"}
+    return np.ascontiguousarray(mono), meta
+
+
 def decode_audio(data, max_duration_s, what="audio"):
     """Bytes -> (mono 16kHz float32 samples, meta dict). Raises ApiError."""
     try:
         info = sf.info(io.BytesIO(data))
     except Exception:
+        decoded = _decode_via_ffmpeg(data, max_duration_s, what)
+        if decoded is not None:
+            return decoded
         raise ApiError(415, "unsupported_audio",
-                       "无法解析音频文件，请上传 WAV/FLAC/OGG/MP3（推荐 16kHz WAV）")
+                       "无法解析音频文件，请上传 WAV/FLAC/OGG/MP3/WebM-Opus"
+                       "（WebM 需服务端装 ffmpeg）")
     if info.samplerate < 8000 or info.samplerate > 48000:
         raise ApiError(415, "unsupported_sample_rate",
                        f"采样率 {info.samplerate}Hz 不支持（接受 8000–48000）")
