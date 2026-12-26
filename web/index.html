@@ -45,6 +45,16 @@
   audio{width:100%;margin-top:8px}
   .switch{display:flex;align-items:center;gap:8px;font-size:13px;margin-top:12px}
   .switch input{width:auto}
+  .modes{display:flex;gap:0;margin-bottom:12px;border:1px solid var(--line);
+    border-radius:8px;overflow:hidden}
+  .modes button{flex:1;margin:0;border-radius:0;background:#0d1117;color:var(--muted)}
+  .modes button.active{background:var(--accent);color:#fff}
+  .answer{border:1px solid var(--ok);border-radius:10px;padding:12px;margin-top:10px;
+    line-height:1.7;white-space:pre-wrap}
+  .evidence{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.7}
+  pre.md{background:#0d1117;border:1px solid var(--line);border-radius:10px;
+    padding:12px;white-space:pre-wrap;word-break:break-all;font-size:13px;
+    max-height:420px;overflow:auto}
 </style>
 </head>
 <body>
@@ -87,7 +97,12 @@
   </section>
 
   <section class="card">
-    <h2>3. 识别（单人 / 双人叠音）</h2>
+    <h2>3. 识别 / 问答</h2>
+    <div class="modes">
+      <button id="mode-remember" class="active">Remember（识别+记）</button>
+      <button id="mode-ask">Ask（问记忆）</button>
+    </div>
+    <div id="remember-panel">
     <div class="row">
       <button id="utt-rec">● 录音识别</button>
       <button class="secondary" id="utt-file-btn" type="button">上传音频识别</button>
@@ -107,6 +122,41 @@
       认不准、访客、降级、短于 3 秒的内容不会写入记忆。</div>
     <div class="status" id="utt-status"></div>
     <div id="result"></div>
+    </div>
+    <div id="ask-panel" hidden>
+      <div class="row">
+        <button id="ask-rec">● 录音提问</button>
+        <button class="secondary" id="ask-stop" type="button">■ 停止朗读 (Esc)</button>
+        <label class="switch" style="margin-top:8px">
+          <input type="checkbox" id="ask-speak" checked> 语音朗读答案</label>
+      </div>
+      <label>或文本提问（需选说话人）</label>
+      <div class="row">
+        <select id="ask-speaker" style="flex:1"></select>
+      </div>
+      <input type="text" id="ask-question" placeholder="如：我空调喜欢多少度？">
+      <button id="ask-send">文本提问</button>
+      <div class="hint">录音提问先用声纹认人，访客/认不准不检索记忆。
+        90 秒内同一人的短追问会自动带上上一句问题。
+        朗读用浏览器 speechSynthesis，依赖本机中文语音；无中文语音时可能读不出或发音不准。</div>
+      <div class="status" id="ask-status"></div>
+      <div id="ask-result"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>4. 交接单（按人汇总记忆）</h2>
+    <label>选择说话人</label>
+    <div id="handoff-speakers"><span class="hint">加载中…</span></div>
+    <label>主题（可选，留空取近期记忆）</label>
+    <input type="text" id="handoff-query" placeholder="如：空调偏好">
+    <div class="row">
+      <button id="handoff-gen">生成交接单</button>
+      <button class="secondary" id="handoff-download" disabled>下载 .md</button>
+    </div>
+    <div class="hint">只汇总个人记忆；团队知识库/Agent 案例暂无数据源，不包含。</div>
+    <div class="status" id="handoff-status"></div>
+    <pre class="md" id="handoff-md" hidden></pre>
   </section>
 
   <section class="card">
@@ -239,6 +289,15 @@ async function loadSpeakers() {
           '<span class="tag">参考音 ' + (s.reference_count || 1) + ' 条</span></span>' +
           '<button class="danger" data-del="' + escapeHtml(s.speaker_id) + '">删除</button></div>'
         ).join("");
+    $("ask-speaker").innerHTML = r.speakers.map(s =>
+      '<option value="' + escapeHtml(s.speaker_id) + '">' +
+      escapeHtml(s.name) + "（" + escapeHtml(s.speaker_id) + "）</option>").join("");
+    $("handoff-speakers").innerHTML = r.count === 0
+      ? '<span class="hint">还没有注册说话人。</span>'
+      : r.speakers.map(s =>
+          '<label class="switch"><input type="checkbox" class="handoff-pick" value="' +
+          escapeHtml(s.speaker_id) + '" checked> ' + escapeHtml(s.name) +
+          "（" + escapeHtml(s.speaker_id) + "）</label>").join("");
     document.querySelectorAll("[data-del]").forEach(btn =>
       btn.onclick = async () => {
         if (!confirm("删除说话人 " + btn.dataset.del + "？")) return;
@@ -304,11 +363,156 @@ $("utt-file").onchange = e => { if (e.target.files[0]) doUtterance(e.target.file
 $("long-file-btn").onclick = () => $("long-file").click();
 $("long-file").onchange = e => { if (e.target.files[0]) doUtterance(e.target.files[0], true); };
 
+
+/* ---------- Remember / Ask 模式切换 ---------- */
+function setMode(ask) {
+  $("mode-remember").classList.toggle("active", !ask);
+  $("mode-ask").classList.toggle("active", ask);
+  $("remember-panel").hidden = ask;
+  $("ask-panel").hidden = !ask;
+  if (ask) stopSpeaking();
+}
+$("mode-remember").onclick = () => setMode(false);
+$("mode-ask").onclick = () => setMode(true);
+
+/* ---------- 语音回复：浏览器 speechSynthesis，可打断 ---------- */
+function stopSpeaking() {
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+}
+$("ask-stop").onclick = stopSpeaking;
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") stopSpeaking();
+});
+function speak(text) {
+  if (!$("ask-speak").checked || !text) return;
+  if (!("speechSynthesis" in window)) {
+    setStatus("ask-status", "当前浏览器不支持 speechSynthesis，无法朗读", "warn");
+    return;
+  }
+  stopSpeaking();
+  const utter = new SpeechSynthesisUtterance(text);
+  const voices = speechSynthesis.getVoices();
+  const zh = voices.find(v => /^zh/i.test(v.lang)) ||
+             voices.find(v => /chinese|mandarin/i.test(v.name));
+  if (zh) { utter.voice = zh; utter.lang = zh.lang; }
+  else utter.lang = "zh-CN";
+  speechSynthesis.speak(utter);
+}
+if ("speechSynthesis" in window) speechSynthesis.getVoices();
+
+/* ---------- Ask：录音/文本提问，90 秒追问带上下文 ---------- */
+let lastAsk = null;  // {speaker_id, question, at}
+function followUpPrevious(speakerId, question) {
+  if (!lastAsk) return null;
+  const within = Date.now() - lastAsk.at <= 90_000;
+  const samePerson = !speakerId || lastAsk.speaker_id === speakerId;
+  const short = (question || "").replace(/\s/g, "").length <= 12;
+  return within && samePerson && short ? lastAsk.question : null;
+}
+function renderAsk(r) {
+  if (r.refused) {
+    $("ask-result").innerHTML = '<div class="answer" style="border-color:var(--warn)">' +
+      "未识别为已注册说话人，不检索个人记忆。</div>";
+    setStatus("ask-status", r.reason || "已拒答", "warn");
+    return;
+  }
+  if (!r.enabled) {
+    $("ask-result").innerHTML = "";
+    setStatus("ask-status", r.reason || "记忆问答未启用", "warn");
+    return;
+  }
+  const ev = (r.evidence || []).map((e, i) =>
+    (i + 1) + ". " + escapeHtml(e.text) +
+    (e.score != null ? "（相关度 " + e.score + "）" : "")).join("<br>");
+  $("ask-result").innerHTML =
+    '<div class="hint">' + escapeHtml(r.name || r.speaker_id) + " 问：" +
+    escapeHtml(r.question) +
+    (r.previous_question ? "（追问，上一句：" + escapeHtml(r.previous_question) + "）" : "") +
+    " · 答案来源 " + escapeHtml(r.answer_source || "") + "</div>" +
+    '<div class="answer">' + escapeHtml(r.answer || "") + "</div>" +
+    (ev ? '<div class="evidence">依据：<br>' + ev + "</div>" : "");
+  setStatus("ask-status", "完成", "ok");
+  lastAsk = { speaker_id: r.speaker_id, question: r.question, at: Date.now() };
+  speak(r.answer);
+}
+async function doAskAudio(blob) {
+  stopSpeaking();  // 开口提问即打断朗读
+  setStatus("ask-status", "识别说话人并检索记忆…");
+  const form = new FormData();
+  form.append("audio", blob, "question.wav");
+  const prev = followUpPrevious(null, "");
+  if (prev) form.append("previous_question", prev);
+  try {
+    renderAsk(await api("/api/ask", { method: "POST", body: form }));
+  } catch (e) { setStatus("ask-status", "提问失败：" + e.message, "bad"); }
+}
+$("ask-rec").onclick = () => toggleRecord($("ask-rec"),
+  (blob, err) => err ? setStatus("ask-status", err.message, "bad") : doAskAudio(blob))
+  .catch(e => setStatus("ask-status", e.message, "bad"));
+$("ask-send").onclick = async () => {
+  stopSpeaking();
+  const speakerId = $("ask-speaker").value;
+  const question = $("ask-question").value.trim();
+  if (!speakerId || !question) {
+    setStatus("ask-status", "请选择说话人并填写问题", "warn"); return;
+  }
+  setStatus("ask-status", "检索记忆…");
+  const body = { speaker_id: speakerId, question };
+  const prev = followUpPrevious(speakerId, question);
+  if (prev) body.previous_question = prev;
+  try {
+    renderAsk(await api("/api/ask", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body) }));
+  } catch (e) { setStatus("ask-status", "提问失败：" + e.message, "bad"); }
+};
+$("ask-question").addEventListener("keydown", e => {
+  if (e.key === "Enter") $("ask-send").click();
+});
+
+/* ---------- 交接单 ---------- */
+let handoffMarkdown = "";
+$("handoff-gen").onclick = async () => {
+  const ids = [...document.querySelectorAll(".handoff-pick:checked")]
+    .map(el => el.value);
+  if (!ids.length) {
+    setStatus("handoff-status", "请至少选一位说话人", "warn"); return;
+  }
+  setStatus("handoff-status", "汇总记忆中…");
+  try {
+    const r = await api("/api/handoff", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speaker_ids: ids,
+                             query: $("handoff-query").value.trim() || undefined }) });
+    if (!r.enabled) {
+      setStatus("handoff-status", r.reason || "交接单未启用", "warn");
+      $("handoff-md").hidden = true;
+      $("handoff-download").disabled = true;
+      return;
+    }
+    handoffMarkdown = r.markdown;
+    $("handoff-md").textContent = r.markdown;
+    $("handoff-md").hidden = false;
+    $("handoff-download").disabled = false;
+    setStatus("handoff-status", "已生成：" + r.speakers.map(s =>
+      s.name + " " + s.evidence_count + " 条").join("、"), "ok");
+  } catch (e) { setStatus("handoff-status", "生成失败：" + e.message, "bad"); }
+};
+$("handoff-download").onclick = () => {
+  const blob = new Blob([handoffMarkdown], { type: "text/markdown" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "handoff.md";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
 /* ---------- 健康检查 ---------- */
 api("/health").then(h => {
   $("health").textContent = "服务正常 · 已注册 " + h.registered_speakers + " 人 · " +
     (h.auth_enabled ? "鉴权已开启" : "未开启鉴权（仅限本机）") + " · " +
-    (h.everos_write_configured ? "EverOS 写入已配置" : "EverOS 写入未配置");
+    (h.everos_write_configured ? "EverOS 记忆已配置" : "EverOS 记忆未配置") + " · " +
+    (h.reply_llm_configured ? "LLM 综合回复已配置" : "回复为摘要拼接");
 }).catch(e => { $("health").textContent = "服务连接失败：" + e.message; });
 loadSpeakers();
 </script>

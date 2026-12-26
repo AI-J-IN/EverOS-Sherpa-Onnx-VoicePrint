@@ -2,7 +2,7 @@
 """End-to-end API smoke test against a running sherpa_voice service.
 
 Assumes a FRESH registry (visitor case needs Maya unregistered), e.g.:
-  SHERPA_VOICE_TOKEN=test-token sherpa_voice/run_service.sh --port 18766 \
+  SHERPA_VOICE_TOKEN=test-token scripts/run_service.sh --port 18766 \
       --registry /tmp/api_registry.json --data-dir /tmp/api_data --log off
   .venv/bin/python tests/api_smoke.py \
       --base http://127.0.0.1:18766 --token test-token
@@ -203,6 +203,69 @@ def main():
               st == 200 and mem.get("requested") and not mem.get("enabled")
               and tr.get("memory_written") is False,
               f"{st} memory={mem}")
+
+    # Ask: memory retrieval Q&A (mock EverOS/LLM when service started
+    # with SHERPA_VOICE_EVEROS_MOCK=1 / SHERPA_VOICE_REPLY_MOCK=1)
+    payload = json.dumps({"speaker_id": "apiA",
+                          "question": "我空调喜欢多少度？"}).encode()
+    st, r, dt = c.call("POST", "/api/ask", payload, "application/json")
+    if r.get("enabled"):
+        check("ask text hit (mock)", st == 200 and not r["refused"]
+              and r["speaker_id"] == "apiA" and r.get("answer")
+              and len(r.get("evidence") or []) >= 1
+              and r.get("answer_source") in ("llm", "summary"),
+              f"{st} {dt:.2f}s source={r.get('answer_source')} "
+              f"answer={r.get('answer')}")
+        payload = json.dumps(
+            {"speaker_id": "apiA", "question": "那咖啡呢？",
+             "previous_question": "我空调喜欢多少度？"}).encode()
+        st, r, dt = c.call("POST", "/api/ask", payload, "application/json")
+        check("ask follow-up context (mock)", st == 200
+              and r.get("previous_question") == "我空调喜欢多少度？"
+              and r.get("answer"), f"{st} {dt:.2f}s")
+    else:
+        check("ask disabled without key", st == 200
+              and r.get("enabled") is False and r.get("answer") is None,
+              f"{st} {r.get('reason')}")
+
+    st, r, dt = c.upload("/api/ask", {}, BASE / "aishell/A_test.wav")
+    check("ask audio routes speaker", st == 200
+          and r.get("speaker_id") == "apiA" and not r.get("refused"),
+          f"{st} {dt:.2f}s enabled={r.get('enabled')} "
+          f"q={r.get('question')}")
+
+    st, r, dt = c.upload("/api/ask", {},
+                         BASE / "demo_wav/voxlock-v1-room-maya.wav")
+    check("ask visitor refused", st == 200 and r.get("refused") is True
+          and r.get("answer") is None and not r.get("evidence"),
+          f"{st} {dt:.2f}s reason={r.get('reason')}")
+
+    payload = json.dumps({"question": "我空调喜欢多少度？"}).encode()
+    st, r, dt = c.call("POST", "/api/ask", payload, "application/json")
+    check("ask text missing speaker 400", st == 400, f"{st}")
+    payload = json.dumps({"speaker_id": "nobody",
+                          "question": "我空调喜欢多少度？"}).encode()
+    st, r, dt = c.call("POST", "/api/ask", payload, "application/json")
+    check("ask unknown speaker 404", st == 404, f"{st}")
+
+    # Handoff: per-speaker Markdown summary
+    payload = json.dumps({"speaker_ids": ["apiA", "apiB"],
+                          "query": "空调偏好"}).encode()
+    st, r, dt = c.call("POST", "/api/handoff", payload, "application/json")
+    if r.get("enabled"):
+        md = r.get("markdown") or ""
+        check("handoff markdown (mock)", st == 200
+              and md.startswith("# 交接单") and "## apiA（apiA）" in md
+              and "## apiB（apiB）" in md and "### 要点" in md
+              and "### 依据" in md and "暂无数据源" in md,
+              f"{st} {dt:.2f}s speakers={r.get('speakers')}")
+    else:
+        check("handoff disabled without key", st == 200
+              and r.get("enabled") is False and r.get("markdown") is None,
+              f"{st} {r.get('reason')}")
+    payload = json.dumps({"speaker_ids": []}).encode()
+    st, r, dt = c.call("POST", "/api/handoff", payload, "application/json")
+    check("handoff empty 400", st == 400, f"{st}")
 
     body, ctype = multipart({}, "audio", "big.wav", b"\0" * 11_000_000)
     st, r, dt = c.call("POST", "/api/utterance", body, ctype)

@@ -27,7 +27,7 @@ SHERPA_VOICE_TOKEN=xxxx scripts/run_service.sh   # 开鉴权
 
 服务根路径 `GET /` 返回 `web/index.html`（原生 HTML/CSS/JS，零依赖）：
 录音/上传注册、追加参考音、说话人列表/删除、录音/上传识别、长音频分段、
-write_memory 开关与 session 策略。页面本身公开（不含数据），`/api/*`
+write_memory 开关与 session 策略；Remember/Ask 模式切换、Ask 录音/文本提问+浏览器 TTS 朗读（Stop/Esc 打断、90 秒追问带上下文）、交接单生成与 .md 下载。页面本身公开（不含数据），`/api/*`
 仍按 token 鉴权；页面里可填 Bearer token（存 sessionStorage）。
 麦克风录音需通过 localhost 或 https 打开（浏览器限制），录音在浏览器端
 转 16kHz WAV 后上传。
@@ -173,6 +173,61 @@ curl -X POST http://127.0.0.1:8766/api/process_long -F audio=@meeting.wav
 curl -X POST http://127.0.0.1:8766/api/quality -F audio=@enroll.wav
 ```
 
+### POST /api/ask
+
+记忆检索问答（Ask）。两种入参：
+
+- **录音提问**：multipart `audio`（或 JSON `audio_base64`）。先走编排
+  识别说话人，用转写文本按 `user_id` 检索 EverOS；访客/认不准/
+  降级（无已验证轨）返回 `refused=true`，**不检索个人记忆**。
+  双人双验证时按占优轨回答，`recognition.tracks` 列全部轨。
+- **文本提问**：JSON `{"speaker_id": "alice", "question": "我空调喜欢多少度？"}`，
+  说话人须已注册（未注册 404）。文本模式信任调用方指定身份，
+  对外暴露时务必开 token 鉴权。
+
+可选 `previous_question`：90 秒内短追问的上一句问题，拼入检索
+query 并传给 LLM（前端自动带）。
+
+响应：`{enabled, refused, speaker_id, name, question,
+previous_question, answer, answer_source, evidence[], recognition}`。
+`evidence` 为依据 episodes（`text`/`timestamp`/`score`，有则带）。
+无命中时 `answer="我还没有这条记忆。"`、`answer_source="none"`。
+未设 `EVEROS_API_KEY` 时 `enabled=false`、`answer=null`（录音模式
+仍返回识别结果）。
+
+**LLM 综合回复（可选）**：设 `REPLY_BASE_URL` + `REPLY_MODEL`
+（OpenAI 兼容 Chat Completions，如本机 Ollama
+`http://127.0.0.1:11434/v1`；`REPLY_API_KEY` 可选、只读环境变量）
+后，用检索到的多条记忆综合生成自然回复，`answer_source="llm"`；
+未配置或调用失败回退摘要拼接，`answer_source="summary"`。
+LLM 只依据检索到的记忆作答，prompt 明确禁止编造。
+
+前端演示页 Ask 模式：录音/文本提问、答案+依据展示、浏览器
+`speechSynthesis` 朗读（中文语音优先，依赖本机语音）、Stop 按钮
+与 Esc 打断、开口提问自动打断朗读。
+
+```bash
+curl -X POST http://127.0.0.1:8766/api/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"speaker_id":"alice","question":"我空调喜欢多少度？"}'
+curl -X POST http://127.0.0.1:8766/api/ask -F audio=@question.wav
+```
+
+### POST /api/handoff
+
+交接单：按说话人汇总 EverOS 记忆生成 Markdown。
+
+入参 JSON：`{"speaker_ids": ["alice", "bob"], "query": "空调偏好"}`
+（`query` 可选；有则 search，无则 get 近期记忆；最多 20 人）。
+响应：`{enabled, query, markdown, speakers[{speaker_id, name,
+evidence_count, error}]}`。每人一节：要点 + 依据原文（时间/相关度
+有则带）。未设 `EVEROS_API_KEY` 时 `enabled=false`、`markdown=null`。
+
+边界：**只汇总个人记忆**。官方交接单还引用团队知识库与 Agent
+案例，本项目暂无该数据源，生成文档中已注明，不冒充。前端可
+一键生成、预览并下载 `.md`。
+
+
 ## 错误码
 
 | HTTP | code | 含义 |
@@ -188,6 +243,7 @@ curl -X POST http://127.0.0.1:8766/api/quality -F audio=@enroll.wav
 | 429 | too_many_requests | 推理队列满 |
 | 500 | internal_error | 内部错误（细节只进服务端日志） |
 | 504 | request_timeout | 排队+执行超时 |
+| 502 | everos_error | EverOS 检索失败（ask） |
 
 ## 能力边界（不要超卖）
 

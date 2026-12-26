@@ -62,6 +62,7 @@ from .orchestrator import Orchestrator
 from .quality import check_enrollment
 from .registry import Registry
 from .everos_adapter import EverOSAdapter, EverOSError
+from .replies import LLMReplyClient, build_answer, extract_evidence
 
 PKG_DIR = Path(__file__).resolve().parent
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
@@ -94,6 +95,11 @@ class ServiceConfig:
     everos_api_key: str = None        # EVEROS_API_KEY; None = writes off
     everos_base_url: str = None       # EVEROS_BASE_URL override (self-host)
     everos_mock: bool = False         # test only: mock transport, no HTTP
+    reply_base_url: str = None        # REPLY_BASE_URL (OpenAI-compatible)
+    reply_model: str = None           # REPLY_MODEL
+    reply_api_key: str = None         # REPLY_API_KEY (env only, never logged)
+    reply_mock: bool = False          # test only: canned LLM reply
+    reply_mock_fail: bool = False     # test only: LLM always fails -> fallback
     web_dir: Path = None              # demo page dir; None = auto-detect
 
     @classmethod
@@ -118,6 +124,11 @@ class ServiceConfig:
         cfg.everos_api_key = env.get("EVEROS_API_KEY") or None
         cfg.everos_base_url = env.get("EVEROS_BASE_URL") or None
         cfg.everos_mock = truthy(env.get("SHERPA_VOICE_EVEROS_MOCK", ""))
+        cfg.reply_base_url = env.get("REPLY_BASE_URL") or None
+        cfg.reply_model = env.get("REPLY_MODEL") or None
+        cfg.reply_api_key = env.get("REPLY_API_KEY") or None
+        cfg.reply_mock = truthy(env.get("SHERPA_VOICE_REPLY_MOCK", ""))
+        cfg.reply_mock_fail = truthy(env.get("SHERPA_VOICE_REPLY_MOCK_FAIL", ""))
         if env.get("SHERPA_VOICE_WEB_DIR"):
             cfg.web_dir = Path(env["SHERPA_VOICE_WEB_DIR"])
         return cfg
@@ -374,6 +385,16 @@ class VoiceService:
             def transport(method, url, headers, payload, timeout):
                 self._everos_calls.append(
                     {"url": url, "payload": payload})
+                if url.endswith(("/search", "/get")):
+                    uid = payload.get("user_id", "?")
+                    q = payload.get("query", "")
+                    return 200, {"data": {"episodes": [
+                        {"episode": f"{uid} 的记忆：空调偏好二十一度，"
+                                    f"负责安卓崩溃率跟进（mock）",
+                         "timestamp": 1766707200000, "score": 0.91},
+                        {"episode": f"{uid} 的记忆：平时喝无糖黑咖啡（mock）",
+                         "timestamp": 1766793600000, "score": 0.83},
+                    ], "query_echo": q}}
                 return 200, {"data": {"mock": True}}
             self.everos_adapter = EverOSAdapter(transport=transport)
             return self.everos_adapter
@@ -461,6 +482,12 @@ class VoiceService:
             "everos_write_configured": bool(self.cfg.everos_api_key
                                             or self.cfg.everos_mock
                                             or self.everos_adapter),
+            "everos_ask_configured": bool(self.cfg.everos_api_key
+                                          or self.cfg.everos_mock
+                                          or self.everos_adapter),
+            "reply_llm_configured": bool(
+                (self.cfg.reply_base_url and self.cfg.reply_model)
+                or self.cfg.reply_mock),
             "uptime_s": round(time.time() - self.started_at, 1),
         }
 
@@ -605,6 +632,188 @@ class VoiceService:
             return out
         return {"audio": meta, **self._run_gated(do)}
 
+    # -- Ask: memory retrieval Q&A (+ optional LLM synthesis) --------------
+    def _get_llm_client(self):
+        if getattr(self, "_llm_client", None) is not None:
+            return self._llm_client
+        if self.cfg.reply_mock:
+            def transport(url, headers, payload, timeout):
+                if self.cfg.reply_mock_fail:
+                    return 500, {"error": "mock failure"}
+                return 200, {"choices": [{"message": {"content":
+                    "根据你的记忆，你的空调偏好是二十一度，"
+                    "平时喝无糖黑咖啡。（mock LLM 综合）"}}]}
+            self._llm_client = LLMReplyClient(
+                base_url="http://mock.invalid/v1", model="mock-model",
+                transport=transport)
+            return self._llm_client
+        client = LLMReplyClient(base_url=self.cfg.reply_base_url,
+                                model=self.cfg.reply_model,
+                                api_key=self.cfg.reply_api_key or "")
+        self._llm_client = client if client.configured else None
+        return self._llm_client
+
+    def ask(self, fields, audio_bytes=None):
+        """POST /api/ask: audio (voiceprint routes the memory) or text.
+
+        Audio mode: orchestrate first; no verified speaker (visitor /
+        unknown / degraded) -> refused, memory is NOT searched.
+        Text mode: speaker_id + question required, speaker must be
+        registered (voiceprint score is routing, not auth -- text mode
+        trusts the caller, keep token auth on when exposed).
+        previous_question: follow-up context, folded into the search
+        query and the LLM prompt.
+        """
+        fields = fields or {}
+        question = (fields.get("question") or fields.get("text") or "").strip()
+        previous = (fields.get("previous_question") or "").strip() or None
+        recognition = None
+        if audio_bytes is not None:
+            samples, meta = decode_audio(audio_bytes,
+                                         self.cfg.max_utterance_s, "提问音频")
+            if meta["duration_s"] < 0.3:
+                raise ApiError(422, "audio_too_short",
+                               "音频短于 0.3s，无法识别")
+            def do():
+                self._require_speakers()
+                return self._shape_segment(
+                    self.orch.process_segment(samples, SR))
+            seg = self._run_gated(do)
+            recognition = {"audio": meta, "path": seg["path"],
+                           "degraded": seg["degraded"],
+                           "tracks": seg["tracks"],
+                           "raw_scores": seg["raw_scores"]}
+            verified = [t for t in seg["tracks"]
+                        if t["verified"] and t["speaker_id"]]
+            if not verified:
+                return {"enabled": True, "refused": True,
+                        "reason": "未识别为已注册说话人（访客/认不准），"
+                                  "不检索个人记忆",
+                        "speaker_id": None, "question": question or None,
+                        "answer": None, "evidence": [],
+                        "recognition": recognition}
+            # dual verified: answer for the dominant track, list both
+            track = max(verified, key=lambda t: t["self_score"] or 0)
+            speaker_id = track["speaker_id"]
+            if not question:
+                question = (track["text"] or "").strip()
+            if not question:
+                raise ApiError(422, "empty_question",
+                               "转写为空，无法作为问题检索")
+        else:
+            speaker_id = (fields.get("speaker_id") or "").strip()
+            if not speaker_id:
+                raise ApiError(400, "missing_speaker_id",
+                               "文本提问需指定 speaker_id")
+            if not question:
+                raise ApiError(400, "missing_question",
+                               "文本提问需提供 question")
+            with self._state_lock:
+                known = speaker_id in self.registry.speakers
+            if not known:
+                raise ApiError(404, "speaker_not_found",
+                               f"speaker_id {speaker_id} 未注册")
+        info = self.registry.speakers.get(speaker_id) or {}
+        name = info.get("name") or speaker_id
+        adapter = self._get_everos_adapter()
+        if adapter is None:
+            return {"enabled": False, "refused": False,
+                    "reason": "EVEROS_API_KEY 未设置，记忆问答未启用",
+                    "speaker_id": speaker_id, "name": name,
+                    "question": question, "answer": None, "evidence": [],
+                    "recognition": recognition}
+        search_query = f"{previous} {question}" if previous else question
+        try:
+            result = adapter.search_memory(speaker_id, search_query,
+                                           method="hybrid", top_k=5)
+        except EverOSError as e:
+            raise ApiError(502, "everos_error", f"EverOS 检索失败：{e}")
+        evidence = extract_evidence(result)
+        answer, source = build_answer(
+            question, evidence, llm_client=self._get_llm_client(),
+            previous_question=previous, speaker_name=name)
+        return {"enabled": True, "refused": False,
+                "speaker_id": speaker_id, "name": name,
+                "question": question,
+                "previous_question": previous,
+                "answer": answer, "answer_source": source,
+                "evidence": evidence,
+                "search_elapsed_s": result.get("elapsed_s"),
+                "recognition": recognition}
+
+    # -- Handoff: per-speaker memory summary as Markdown --------------------
+    def handoff(self, fields):
+        """POST /api/handoff: {speaker_ids: [...], query?: str}.
+
+        Summarizes each speaker's EverOS memories (search when query
+        given, else get) into a Markdown handoff. Personal memories
+        only -- no team knowledge base / agent-case source is wired,
+        and the document says so instead of pretending otherwise.
+        """
+        fields = fields or {}
+        raw = fields.get("speaker_ids") or fields.get("speaker_id") or []
+        if isinstance(raw, str):
+            speaker_ids = [x.strip() for x in raw.split(",") if x.strip()]
+        elif isinstance(raw, list):
+            speaker_ids = [str(x).strip() for x in raw if str(x).strip()]
+        else:
+            speaker_ids = []
+        if not speaker_ids:
+            raise ApiError(400, "missing_speaker_ids",
+                           "需提供 speaker_ids 列表")
+        if len(speaker_ids) > 20:
+            raise ApiError(400, "too_many_speakers",
+                           "speaker_ids 最多 20 个")
+        query = (fields.get("query") or "").strip() or None
+        adapter = self._get_everos_adapter()
+        if adapter is None:
+            return {"enabled": False,
+                    "reason": "EVEROS_API_KEY 未设置，交接单未启用",
+                    "markdown": None, "speakers": []}
+        sections, summaries = [], []
+        for sid in speaker_ids:
+            info = self.registry.speakers.get(sid) or {}
+            name = info.get("name") or sid
+            try:
+                if query:
+                    result = adapter.search_memory(sid, query,
+                                                   method="hybrid", top_k=10)
+                else:
+                    result = adapter.get_memories(sid, page_size=20)
+                evidence = extract_evidence(result, limit=20)
+                error = None
+            except EverOSError as e:
+                evidence, error = [], str(e)
+            summaries.append({"speaker_id": sid, "name": name,
+                              "evidence_count": len(evidence),
+                              "error": error})
+            lines = [f"## {name}（{sid}）", ""]
+            if error:
+                lines.append(f"> 记忆读取失败：{error}")
+            elif not evidence:
+                lines.append("（暂无相关记忆）")
+            else:
+                lines.append("### 要点")
+                lines += [f"- {e['text']}" for e in evidence]
+                lines += ["", "### 依据"]
+                for e in evidence:
+                    meta = []
+                    if e.get("timestamp"):
+                        meta.append(f"时间 {e['timestamp']}")
+                    if e.get("score") is not None:
+                        meta.append(f"相关度 {e['score']}")
+                    suffix = f"（{'，'.join(meta)}）" if meta else ""
+                    lines.append(f"- {e['text']}{suffix}")
+            sections.append("\n".join(lines))
+        title = "# 交接单" + (f"：{query}" if query else "")
+        markdown = "\n\n".join(
+            [title, "> 由 sherpa_voice 按说话人汇总 EverOS 个人记忆生成；"
+                    "团队知识库/Agent 案例暂无数据源，未包含。"]
+            + sections) + "\n"
+        return {"enabled": True, "query": query, "markdown": markdown,
+                "speakers": summaries}
+
+
 
 # --------------------------------------------------------------------------
 # HTTP shell
@@ -667,6 +876,39 @@ class Handler(BaseHTTPRequestHandler):
         return header.startswith("Bearer ") and hmac.compare_digest(
             header[7:].strip(), token)
 
+
+    def _read_json_fields(self, max_bytes):
+        body = self._read_body(max_bytes)
+        if not body:
+            return {}
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except Exception:
+            raise ApiError(400, "bad_json", "JSON 解析失败")
+        if not isinstance(obj, dict):
+            raise ApiError(400, "bad_json", "请求体需为 JSON 对象")
+        return obj
+
+    def _ask_dispatch(self, svc, small):
+        """Ask accepts multipart audio, JSON audio_base64, or JSON text."""
+        ctype = self.headers.get("Content-Type", "")
+        if ctype.startswith("multipart/form-data"):
+            fields, audio = parse_request_audio(
+                self, self._read_body(small), small)
+            return svc.ask(fields, audio)
+        obj = self._read_json_fields(small)
+        if obj.get("audio_base64"):
+            try:
+                audio = base64.b64decode(obj.pop("audio_base64"),
+                                         validate=True)
+            except (binascii.Error, ValueError):
+                raise ApiError(400, "bad_base64",
+                               "audio_base64 不是合法 base64")
+            fields = {k: (str(v).lower() if isinstance(v, bool) else str(v))
+                      for k, v in obj.items() if v is not None}
+            return svc.ask(fields, audio)
+        return svc.ask(obj, None)
+
     # -- routing ---------------------------------------------------------------
     def _dispatch(self):
         svc = self.server.service
@@ -709,6 +951,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/quality":
                 return 200, svc.quality(audio)
             return 200, svc.utterance(audio, fields)
+        if method == "POST" and path == "/api/ask":
+            return 200, self._ask_dispatch(svc, small)
+        if method == "POST" and path == "/api/handoff":
+            return 200, svc.handoff(self._read_json_fields(small))
         if method == "POST" and path == "/api/process_long":
             fields, audio = parse_request_audio(
                 self, self._read_body(large), large)

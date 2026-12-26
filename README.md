@@ -64,6 +64,23 @@
 | 多参考音 | 每人 2 条参考：本人分均值 0.809→0.842、最低分 0.721→0.804，2s 短指令最低分 0.691→0.768；陌生人最高分基本不变（0.498→0.496） |
 
 
+## 功能（对齐官方 EverOS-VoicePrint 应用层）
+
+| 功能 | 状态 | 说明 |
+|---|---|---|
+| 声纹注册（多参考音+质量门） | ✅ | 每人多条参考音平均，带噪/过短拦截 |
+| 双人叠音拆轨+转写 | ✅ | 多候选探针，CER 0.66% |
+| EverOS 按人写入 | ✅ | `write_memory=true`，eligible 门控，per-user/shared session |
+| 记忆检索问答 Ask | ✅ | `POST /api/ask` 录音认人后按人检索，访客拒答不检索；文本模式需指定已注册 speaker_id；答案带依据 episodes |
+| 语音回复 | ✅ | 前端浏览器 `speechSynthesis` 朗读（中文语音优先，依赖本机语音），Stop/Esc/开口打断，90 秒短追问带上下文 |
+| LLM 综合回复 | ✅（可选） | `REPLY_BASE_URL/REPLY_MODEL/REPLY_API_KEY` 接 OpenAI 兼容端点（如 Ollama）综合多条记忆；失败回退摘要拼接 |
+| 交接单 handoff | ✅ | `POST /api/handoff` 按人汇总记忆生成 Markdown，前端可下载；只含个人记忆，团队知识库/Agent 案例暂无数据源 |
+| 访客认领 Claim | ❌ | 访客只判 unknown 不入记忆，无临时访客绑定 |
+| 3D 场景演示 | ❌ | 实用演示页，非官方五大场景 |
+
+Ask/交接单需服务端配置 `EVEROS_API_KEY`，未配置时接口明确返回
+`enabled=false`。接口细节见 `docs/API.md`。
+
 ## 快速开始
 
 ```bash
@@ -112,7 +129,7 @@ curl -L -o models/silero_vad.onnx \
 
 `everos_adapter.py` 零依赖，key 只读环境变量 `EVEROS_API_KEY`
 （`EVEROS_BASE_URL` 可覆盖以便自托管复用）。端到端验证脚本在
-`tests/everos_e2e.py`（`--dry-run` 不发请求）。API 服务也可直接写入：设 `EVEROS_API_KEY` 后请求加 `write_memory=true`（`session_strategy=per_user|shared`），见 `docs/API.md`。
+`tests/everos_e2e.py`（`--dry-run` 不发请求）。API 服务也可直接写入：设 `EVEROS_API_KEY` 后请求加 `write_memory=true`（`session_strategy=per_user|shared`）；问答走 `POST /api/ask`、交接单走 `POST /api/handoff`，见 `docs/API.md`。
 
 ## 目录结构
 

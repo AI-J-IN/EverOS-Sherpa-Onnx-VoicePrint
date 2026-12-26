@@ -1,0 +1,168 @@
+"""记忆问答回复生成：证据抽取 + 可选 LLM 综合（零依赖标准库）。
+
+对齐官方 EverOS-VoicePrint 的 replies 思路：
+- Ask 先按 user_id 检索 EverOS 记忆，答案必须带依据（episodes）。
+- 配置了 REPLY_BASE_URL / REPLY_MODEL（OpenAI 兼容 Chat Completions
+  端点，如本机 Ollama）时，用多条记忆综合生成自然回复；
+  未配置或调用失败时回退为摘要拼接，绝不编造记忆里没有的内容。
+- REPLY_API_KEY 只从环境变量读，不记录、不进日志。
+
+无记忆命中时统一回复「我还没有这条记忆」，与官方行为一致。
+"""
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+NO_MEMORY_ANSWER = "我还没有这条记忆。"
+
+_TEXT_KEYS = ("episode", "summary", "content", "subject", "text")
+_TIME_KEYS = ("timestamp", "created_at", "time", "start_time", "date")
+_SCORE_KEYS = ("score", "similarity", "relevance", "_score")
+
+
+def extract_evidence(search_result, limit=10):
+    """EverOS search/get 返回 -> [{text, timestamp, score}]（去重保序）。
+
+    容忍 data 为 dict/list 及多层嵌套；同一 dict 里优先 episode，
+    其次 summary/content。timestamp/score 有则带上，没有为 None。
+    """
+    data = (search_result or {}).get("data")
+    evidence, seen = [], set()
+
+    def visit(obj):
+        if len(evidence) >= limit:
+            return
+        if isinstance(obj, dict):
+            text = next((obj[k] for k in _TEXT_KEYS
+                         if isinstance(obj.get(k), str) and obj[k].strip()),
+                        None)
+            # atomic_facts 可能是字符串列表，逐条算依据
+            facts = obj.get("atomic_facts")
+            if text is None and isinstance(facts, list):
+                for f in facts:
+                    if isinstance(f, str) and f.strip() and f not in seen:
+                        seen.add(f)
+                        evidence.append({"text": f, "timestamp": None,
+                                         "score": None})
+            if text and text not in seen:
+                seen.add(text)
+                ts = next((obj[k] for k in _TIME_KEYS if obj.get(k)), None)
+                score = next((obj[k] for k in _SCORE_KEYS
+                              if isinstance(obj.get(k), (int, float))), None)
+                evidence.append({"text": text, "timestamp": ts,
+                                 "score": score})
+                # 已取到本层文本就不再下钻，避免 summary/episode 重复计数
+                return
+            for v in obj.values():
+                visit(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                visit(v)
+
+    visit(data)
+    return evidence[:limit]
+
+
+def summarize_answer(question, evidence):
+    """无 LLM 时的回退答案：只复述检索到的记忆，不做推断。"""
+    if not evidence:
+        return NO_MEMORY_ANSWER
+    if len(evidence) == 1:
+        return f"根据你的记忆：{evidence[0]['text']}"
+    lines = [f"根据你的记忆，找到 {len(evidence)} 条相关记录："]
+    lines += [f"{i}. {e['text']}" for i, e in enumerate(evidence, 1)]
+    return "\n".join(lines)
+
+
+class LLMReplyClient:
+    """OpenAI 兼容 Chat Completions 客户端（urllib，零依赖）。
+
+    base_url 形如 http://127.0.0.1:11434/v1（Ollama）或
+    https://api.openai.com/v1；请求 POST {base}/chat/completions。
+    transport 可注入供测试 mock：
+    callable(url, headers, payload, timeout) -> (status, dict)。
+    """
+
+    def __init__(self, base_url=None, model=None, api_key=None,
+                 timeout=60, transport=None):
+        self.base_url = (base_url or os.environ.get(
+            "REPLY_BASE_URL", "")).rstrip("/")
+        self.model = model or os.environ.get("REPLY_MODEL", "")
+        self.api_key = api_key if api_key is not None else os.environ.get(
+            "REPLY_API_KEY", "")
+        self.timeout = timeout
+        self._transport = transport
+
+    @property
+    def configured(self):
+        return bool(self.base_url and self.model)
+
+    def generate(self, question, evidence, previous_question=None,
+                 speaker_name=None):
+        """综合多条记忆生成回复；未配置/失败/空返回 None（调用方回退）。"""
+        if not self.configured or not evidence:
+            return None
+        who = f"（提问者：{speaker_name}）" if speaker_name else ""
+        memories = "\n".join(
+            f"{i}. {e['text']}" for i, e in enumerate(evidence, 1))
+        context = (f"\n上一句问题：{previous_question}"
+                   if previous_question else "")
+        prompt = (
+            "你是长期记忆助手。下面是提问者本人的记忆记录，"
+            "只能依据这些记录回答，不要编造记录里没有的内容；"
+            "记录不足以回答时直说不知道。回答简洁自然，一两句话。\n"
+            f"记忆记录：\n{memories}{context}\n"
+            f"问题{who}：{question}")
+        payload = {"model": self.model,
+                   "messages": [{"role": "user", "content": prompt}],
+                   "temperature": 0.2}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = "Bearer " + self.api_key
+        url = self.base_url + "/chat/completions"
+        try:
+            if self._transport is not None:
+                status, resp = self._transport(url, headers, payload,
+                                               self.timeout)
+            else:
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload).encode("utf-8"),
+                    headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req,
+                                                timeout=self.timeout) as r:
+                        status = r.status
+                        resp = json.loads(r.read().decode("utf-8", "replace"))
+                except urllib.error.HTTPError as e:
+                    status = e.code
+                    resp = {}
+            if status >= 400 or not isinstance(resp, dict):
+                return None
+            choices = resp.get("choices") or []
+            if not choices:
+                return None
+            content = (choices[0].get("message") or {}).get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            return None
+        except Exception:
+            # 网络/解析失败一律回退摘要；不抛错、不记录 key
+            return None
+
+
+def build_answer(question, evidence, llm_client=None,
+                 previous_question=None, speaker_name=None):
+    """返回 (answer, source)；source ∈ llm | summary | none。"""
+    if not evidence:
+        return NO_MEMORY_ANSWER, "none"
+    if llm_client is not None:
+        started = time.time()
+        answer = llm_client.generate(question, evidence,
+                                     previous_question=previous_question,
+                                     speaker_name=speaker_name)
+        if answer:
+            return answer, "llm"
+        _ = started  # 耗时由调用方整体计时
+    return summarize_answer(question, evidence), "summary"
