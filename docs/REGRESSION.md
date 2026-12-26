@@ -4,7 +4,7 @@
 
 双人 3 段叠音合计：认出 6/6，加权 CER 1/152 = 0.66%（历史策略 c 3/152 = 1.97%）。
 
-模型加载 {'campplus_s': 0.513, 'sensevoice_s': 1.783}；总墙钟 89.22s；峰值 RSS 1366.3MB。
+模型加载 {'campplus_s': 0.566, 'sensevoice_s': 1.692}；总墙钟 114.53s；峰值 RSS 1295.6MB。
 
 ## 注册质量门
 
@@ -22,24 +22,24 @@
 
 | 用例 | 路径 | 认出 | CER(认出) | 耗时 | 历史 |
 |---|---|---|---:|---|---|
-| 单人 A | single | A | 0.00% | 3.328s / RTF 0.659 | 0% |
-| 单人 B | single | B | 0.00% | 4.875s / RTF 0.928 | 0% |
-| 单人 Maya | single | Maya | 0.00% | 0.741s / RTF 0.109 | 0% |
-| 单人 Jules | single | Jules | 0.00% | 6.205s / RTF 0.917 | 0% |
-| 双人 aishell_mix | probe | A,B | 2.70% | 4.137s / RTF 0.787 | 策略c 6轨合计1.97% |
-| 双人 room_mix | probe | Jules,Maya | 0.00% | 5.554s / RTF 0.82 | 同上 |
-| 双人 drive_mix | multi | Jules,Maya | 0.00% | 7.973s / RTF 1.324 | 同上 |
-| 男男同性混音 | probe_degraded | - | - | 5.733s | CER64.7% 判错1人 |
-| 4人 aligned | probe | Jules,Maya | 43.75% | 5.162s / RTF 0.762 | 2/4 CER35.94% |
-| 4人 staggered 整段 | probe | Jules,Maya | 79.69% | 20.819s / RTF 1.847 | 1/4 CER54.84% |
+| 单人 A | single | A | 0.00% | 3.205s / RTF 0.635 | 0% |
+| 单人 B | single | B | 0.00% | 2.782s / RTF 0.529 | 0% |
+| 单人 Maya | single | Maya | 0.00% | 3.085s / RTF 0.456 | 0% |
+| 单人 Jules | single | Jules | 0.00% | 8.409s / RTF 1.242 | 0% |
+| 双人 aishell_mix | probe | A,B | 2.70% | 6.623s / RTF 1.26 | 策略c 6轨合计1.97% |
+| 双人 room_mix | probe | Jules,Maya | 0.00% | 8.413s / RTF 1.243 | 同上 |
+| 双人 drive_mix | multi | Jules,Maya | 0.00% | 10.422s / RTF 1.731 | 同上 |
+| 男男同性混音 | probe_degraded | - | - | 11.791s | CER64.7% 判错1人 |
+| 4人 aligned | probe | Jules,Maya | 43.75% | 7.789s / RTF 1.151 | 2/4 CER35.94% |
+| 4人 staggered 整段 | probe | Jules,Maya | 79.69% | 20.463s / RTF 1.816 | 1/4 CER54.84% |
 
 - 访客（Maya 对 A/B 注册表）：path=visitor，memory_eligible=False，原始分 {'A': 0.0515, 'B': 0.1539}
 - 短指令 A 2s：path=single，short=True，memory_eligible=False
-- 男男降级：degraded=True，原因 ["探针 ['A'] 有未解释内容，疑似多人重叠未分离", '残差能量比 0.3055 过高，疑似还有未拆出说话人']
+- 男男降级：degraded=True，原因 ['残差能量比 0.3055 过高，疑似还有未拆出说话人']
 
 ## VAD 长音频
 
-- staggered 分段处理：后端 silero，认出 ['A', 'B', 'Jules']，分段 [(0.218, 6.218, 'probe', ['A', 'B']), (6.218, 11.27, 'single', ['Jules'])]
+- staggered 分段处理：后端 silero，认出 ['A', 'B', 'Jules', 'Maya']，分段 [(0.218, 6.218, 'probe', ['A', 'B']), (6.218, 11.27, 'probe', ['Jules', 'Maya'])]
 - 拼接长音频（A单人+静音+B单人+静音+room双人，19.075s）：认出 ['A', 'B', 'Jules', 'Maya']
   - 0.218–4.856s single [('A', '通过收缩产品线来应对利润率不断滑坡的困境。')]
   - 6.138–11.16s single [('B', '由于中国城镇化率提升，将拉动住房需求。')]

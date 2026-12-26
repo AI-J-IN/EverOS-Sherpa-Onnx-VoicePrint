@@ -44,29 +44,65 @@ class Config:
     # small (4 female strangers, same corpus) -- config, revisit on扩样.
     single_threshold: float = 0.55       # raw top score for single accept
     single_margin: float = 0.20          # raw margin for single accept
-    # Probe trigger gate, lowered 0.29 -> 0.20 after audio_v2: a true second
-    # speaker's raw score can be 0.2025 (hetero_new, silently missed at
-    # 0.29 with eligible=true). False triggers only cost extra probe
-    # isolations (probe verification decides), never false accepts.
-    # Measured cost: clean singles in a 7-person registry probe 0-4
-    # candidates at 0.20 vs 0-2 at 0.29 (probe_explore.json).
-    second_gate: float = 0.20            # multi-candidate probe trigger
-    max_probe_candidates: int = 4        # cap; unprobed remainder => degraded
-    # Fast single check (P0 latency, 2026-12-26): when the raw single-
-    # accept line is met and >=2 probe candidates would be isolated,
-    # isolate the dominant speaker on the loudest 3s window first
-    # (parallel with the first probe). If that track explains the window
-    # (residual energy ratio <= 0.08) there is no second speaker worth
-    # probing. Measured: clean singles residual 0.0003-0.063, mixes
-    # >=0.09 (-9dB weak second 0.090/0.112, equal mixes >=0.16);
-    # a -12dB weak second (0.044/0.068) slips through -- documented
-    # boundary. Noisy singles (MUSAN SNR10, 0.13) fail the check and
-    # fall back to full probing, so failure only costs time.
+    # Probe trigger gate floor, lowered 0.29 -> 0.20 after audio_v2: a true
+    # second speaker's raw score can be 0.2025 (hetero_new, silently
+    # missed at 0.29 with eligible=true).
+    second_gate: float = 0.20            # probe trigger floor
+    # Adaptive gate (10-person fix, 2026-12-26): clean singles' second
+    # score rises with registry size (4-person max ~0.28, 7-person
+    # 0.31-0.42, 10-person 0.21-0.50; complex_test diagnose.json), so the
+    # initial suspicion gate rises 0.015/person above 4, capped at the old
+    # 0.29: gate(4)=0.20, gate(7)=0.245, gate(10)=0.29. The gate alone
+    # cannot separate撞脸 from a true second (true-second raw scores in
+    # complex_test run 0.019-0.55), so it is only the fallback when
+    # residual evidence is inconclusive: low residual clears over-gate
+    # candidates, high residual expands probing below the gate in
+    # residual-score order (see Orchestrator).
+    second_gate_per_speaker: float = 0.015
+    second_gate_max: float = 0.29
+    max_probe_candidates: int = 4        # cap without residual evidence
+    # Residual-guided expansion cap: high residual + residual-score
+    # ordering puts the true second first in 19/20 complex_test mixes
+    # (diagnose_residual.json), so early stop usually probes 1 candidate;
+    # the cap only bounds the all-fail (noise/single) worst case.
+    max_probe_candidates_expanded: int = 8
+    residual_candidate_min: float = 0.15  # residual-score floor when expanding
+
+    def gate_for_registry(self, n_speakers: int) -> float:
+        return round(min(self.second_gate_max,
+                         max(self.second_gate,
+                             self.second_gate + self.second_gate_per_speaker
+                             * max(0, n_speakers - 4))), 4)
+    # Residual check (P0 latency, promoted to primary speaker-count
+    # evidence in the 10-person fix): isolate the dominant speaker on the
+    # loudest 3s window; residual energy ratio decides whether a second
+    # speaker can be present, and the residual waveform's embedding ranks
+    # candidates. Measured window residuals: complex_test clean singles
+    # 0.0001-0.063 except S0724 0.126 / S0726 0.274 (isolation-poor
+    # singles; they fall through to probing + full-track residual),
+    # hetero 0dB mixes 0.43-0.56, +/-6dB mixes 0.17-0.19, historical
+    # -9dB weak second 0.090/0.112; a -12dB weak second (0.044/0.068)
+    # slips through -- documented boundary. Noisy singles (MUSAN SNR10,
+    # 0.13) fail the check and fall back to probing, so failure only
+    # costs time. Threshold kept at 0.08: raising it toward the mix
+    # range would swallow -6/-9dB weak seconds.
     fast_single_window_s: float = 3.0
     fast_single_residual_max: float = 0.08
     probe_min_asr_chars: int = 4         # content evidence for isolated track
     text_similarity_max: float = 0.70    # two tracks more similar => fake/crosstalk
-    residual_ratio_max: float = 0.20     # mix energy unexplained by tracks
+    # Unexplained-content similarity, recalibrated on 10-person data:
+    # fake probes with self >=0.45 on clean singles re-extract the
+    # dominant text (similarity 0.94-1.0); fakes in mixes extract one of
+    # the two true texts. Only a transcript very unlike every accepted
+    # text (<0.60, was 0.70) counts as unexplained, and it only degrades
+    # when residual energy is also unexplained (residual is primary).
+    suspicious_similarity_max: float = 0.60
+    # Mix energy unexplained by accepted tracks. Tightened 0.20 -> 0.15
+    # in the 10-person fix: true pairs in complex_test leave residual
+    # <=0.1215, isolation-poor singles <=0.036 full-track, while the
+    # 4-person aligned mix (2 of 4 recognized) leaves 0.1566 and
+    # same-sex/noise failures leave >=0.21.
+    residual_ratio_max: float = 0.15
 
     # ASR post-processing: remove adjacent repeated CJK segments
     # (isolated-track stutter: 驾驶设置设置/高速高速). Conservative
@@ -77,7 +113,12 @@ class Config:
     # policy
     short_utterance_s: float = 3.0       # below this: no long-term memory write
     max_candidates: int = 4              # cap on per-speaker isolation attempts
-    denoiser_cache_size: int = 4         # LRU cap (memory guard)
+    # LRU cap (memory guard). Raised 4 -> 8 for 10-person registries:
+    # measured ~140MB RSS per cached denoiser (diagnose_residual.json:
+    # 456MB base -> 1872MB at 10 cached), so 8 costs ~+560MB vs 4 and
+    # roughly halves cache-thrash recreations (~0.56s each) when probing
+    # across a 10-person registry. Lower it on memory-tight hosts.
+    denoiser_cache_size: int = 8
 
     # VAD / long-audio segmentation
     vad_threshold: float = 0.5

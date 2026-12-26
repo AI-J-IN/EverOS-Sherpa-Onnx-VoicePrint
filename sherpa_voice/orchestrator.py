@@ -1,5 +1,7 @@
-"""Orchestration: multi-candidate probe isolation (strategy c, revised
-2026-12-26 after audio_v2; see results/audio_v2/FIX_REPORT.md).
+"""Orchestration: residual-first multi-candidate probe isolation
+(strategy c, revised 2026-12-26 after audio_v2, then again after the
+10-person complex_test; see results/audio_v2/FIX_REPORT.md and
+results/complex_test/FIX_REPORT.md).
 
 Why revised: with a 7-person registry the single second-place probe
 probes the wrong person (the true second speaker is often 3rd/4th by raw
@@ -10,26 +12,39 @@ eligible=true). True strangers also reach raw top 0.47-0.50, so the raw
 single-accept line (0.55/0.20) is split from the isolation-track
 verification line (0.45/0.08).
 
+10-person revision: at 10 registrants clean singles' second scores reach
+0.42-0.50, >4 candidates pass the gate (probe truncation degraded even
+0.91-self singles), and the true second speaker's raw rank runs to 6th+
+(raw 0.019 in one case) so raw-order probing capped at 4 misses them.
+Raw scores answer "who is dominant", not "how many speakers", so
+speaker-count evidence is now residual-first: isolate the dominant
+speaker on the loudest window; low residual energy => single (over-gate
+撞脸 candidates are cleared without probing); high residual => probe
+candidates ordered by the residual waveform's embedding scores (true
+second ranked first in 19/20 complex_test mixes), expanding below the
+adaptive gate. Third-speaker suspicion after a verified pair likewise
+rests on unexplained residual energy, not fake-probe residue or
+truncation alone. The probe gate adapts to registry size
+(Config.gate_for_registry) as fallback when residual is inconclusive.
+
 Paths:
-- single: raw top >= single_threshold and margin >= single_margin, and
-  either no non-top candidate reaches the probe gate, or every probed
-  candidate failed verification without suspicious unexplained content
-  (see _suspicious) and residual energy is explained. Eligible.
+- single: raw single-accept line met and window residual explained, or
+  every probed candidate failed verification and full-track residual
+  is explained. Eligible.
 - single_degraded: no candidate over gate but raw top/margin below the
   single-accept line (possible stranger / noisy self): speaker unknown,
   not eligible.
-- probe: top >= voiceprint_threshold, candidates over gate probed in
-  raw-score order (parallel chunks, early stop on first verified);
-  a verified probe + verified top track => both speakers.
+- probe: top >= voiceprint_threshold, candidates probed in residual-
+  score order when residual evidence exists, else raw-score order
+  (parallel chunks, early stop on first verified); a verified probe +
+  verified top track => both speakers.
 - probe_degraded: probes all failed but single-accept line not met
-  (margin too small), or suspicious unexplained probe content, or
-  residual/truncation concerns: speaker unknown or dominant-only,
-  not eligible.
+  (margin too small), or unexplained residual energy remains: speaker
+  unknown or dominant-only, not eligible.
 - multi: top >= threshold but margin < margin_threshold, or top below
   threshold with candidates over gate: isolate top + candidates, verify
-  each, dedupe by transcript similarity. A failed candidate degrades
-  only with suspicious content or raw score >= threshold (plausible
-  unseparated person); weak failed candidates are just absent people.
+  each, dedupe by transcript similarity. Failed candidates / truncation
+  degrade only when residual energy stays unexplained.
 - visitor: nobody plausibly matches (top below single line after probes,
   or top below threshold with no candidate over gate, or multi kept
   nothing): speaker unknown, no memory.
@@ -127,8 +142,10 @@ class Orchestrator:
 
     def _fast_single_check(self, top, samples):
         """Isolate dominant speaker on loudest window; residual energy
-        ratio decides whether a second speaker can be present. See
-        Config.fast_single_residual_max for measured separation."""
+        ratio decides whether a second speaker can be present, and the
+        residual waveform's embedding ranks the other registrants as
+        second-speaker candidates. See Config.fast_single_residual_max
+        for measured separation."""
         n = int(self.cfg.fast_single_window_s * SR)
         if len(samples) <= n:
             window, start = samples, 0
@@ -144,6 +161,14 @@ class Orchestrator:
         others = [v for k, v in scores.items() if k != top]
         margin = round(scores[top] - max(others), 4) if others else scores[top]
         residual = self._residual_ratio(window, [isolated])
+        # residual waveform embedding -> candidate ranking
+        win = np.asarray(window, dtype=np.float64)
+        iso = np.asarray(isolated, dtype=np.float64)
+        denom = float(np.dot(iso, iso))
+        alpha = float(np.dot(win, iso) / denom) if denom else 0.0
+        resid_wave = (win - alpha * iso).astype(np.float32)
+        resid_scores, resid_ranked, resid_t = self._scores(resid_wave)
+        residual_ranked = [(name, s) for name, s in resid_ranked if name != top]
         passed = (residual is not None
                   and residual <= self.cfg.fast_single_residual_max
                   and scores[top] >= self.cfg.voiceprint_threshold
@@ -151,21 +176,25 @@ class Orchestrator:
         return {"passed": passed, "residual_ratio": residual,
                 "self_score": scores[top], "margin": margin,
                 "window_start_s": round(start / SR, 3),
-                "timing": {**timing, "embedding_s": emb_t}}
+                "residual_ranked": residual_ranked,
+                "timing": {**timing, "embedding_s": emb_t,
+                           "residual_embedding_s": resid_t}}
 
     def _suspicious(self, track, reference_texts):
         """Failed track that still carries unexplained speech content:
-        self score at verification level and a transcript unlike every
-        accepted/dominant text. Evidence (probe_explore.json): fake probes
-        on clean singles extract the dominant speaker (text similarity
-        ~0.94-1.0 to raw, self <=0.41 except same-sex solo_A 0.464 at
-        similarity 1.0); a true unseparated second speaker (historical
-        male-male A track) shows self 0.483 with similarity 0.667."""
+        self score at verification level and a transcript very unlike
+        every accepted/dominant text. Evidence: fake probes on clean
+        singles extract the dominant speaker (similarity 0.94-1.0 in
+        10-person diagnose.json, even at self 0.53); fakes in mixes
+        extract one of the true texts. Similarity threshold recalibrated
+        0.70 -> 0.60 (Config.suspicious_similarity_max); callers only let
+        this degrade when residual energy is also unexplained."""
         if track["verified"] or track["self_score"] < self.cfg.voiceprint_threshold:
             return False
         if track["asr_chars"] < self.cfg.probe_min_asr_chars:
             return False
-        return all(text_similarity(track["text"], ref) <= self.cfg.text_similarity_max
+        return all(text_similarity(track["text"], ref)
+                   <= self.cfg.suspicious_similarity_max
                    for ref in reference_texts if ref)
 
     @staticmethod
@@ -209,8 +238,12 @@ class Orchestrator:
         margin = round(top_score - second_score, 4)
         single_accept = (top_score >= cfg.single_threshold
                          and margin >= cfg.single_margin)
-        # non-top candidates over the probe gate, raw-score order
-        over_gate = [n for n, s in ranked[1:] if s >= cfg.second_gate]
+        # non-top candidates: floor gate (safety) and registry-adaptive
+        # gate (initial suspicion; residual evidence overrides both ways)
+        n_registry = len(ranked)
+        adaptive_gate = cfg.gate_for_registry(n_registry)
+        floor_candidates = [n for n, s in ranked[1:] if s >= cfg.second_gate]
+        over_gate = [n for n, s in ranked[1:] if s >= adaptive_gate]
         probe_candidates = over_gate[:cfg.max_probe_candidates]
         probe_truncated = len(over_gate) > len(probe_candidates)
         result = {
@@ -221,6 +254,7 @@ class Orchestrator:
             "short_utterance": short, "degraded": False, "degrade_reasons": [],
             "memory_eligible": False, "residual_ratio": None,
             "probe_candidates": probe_candidates, "single_accept": single_accept,
+            "registry_size": n_registry, "probe_gate": adaptive_gate,
         }
         timings = {"raw_embedding_s": emb_t}
 
@@ -255,8 +289,62 @@ class Orchestrator:
                 result["asr_dedupe"] = dedupe
             return text
 
+        # residual-first speaker-count evidence: whenever a dominant
+        # speaker is plausible, isolate them on the loudest window.
+        # Low residual + raw single-accept => single, clearing any
+        # over-gate撞脸 candidates without probing (the 10-person
+        # truncation degradation). High residual => probe candidates in
+        # residual-score order, expanding below the adaptive gate (true
+        # second speakers can rank 6th+ by raw score). Expansion is
+        # gated on top >= single_threshold so strangers (top 0.47-0.50)
+        # keep the capped floor-candidate probing.
+        fast = None
+        if top_score >= cfg.voiceprint_threshold and \
+                (single_accept or floor_candidates):
+            fast = self._fast_single_check(top, samples)
+            timings["fast_single_check"] = fast["timing"]
+            result["fast_single_check"] = {
+                k: fast[k] for k in ("passed", "residual_ratio",
+                                     "self_score", "margin",
+                                     "window_start_s")}
+            result["residual_ranked"] = [
+                [n, s] for n, s in fast["residual_ranked"][:4]]
+            if single_accept and fast["passed"]:
+                text = raw_asr()
+                result["residual_ratio"] = fast["residual_ratio"]
+                result["speakers"] = [
+                    speaker_entry(top, text, top_score, margin)]
+                result["memory_eligible"] = not short
+                return finish("single")
+            resid_high = (fast["residual_ratio"] is not None
+                          and fast["residual_ratio"]
+                          > cfg.fast_single_residual_max)
+            if resid_high and top_score >= cfg.single_threshold:
+                expanded = [n for n, s in fast["residual_ranked"]
+                            if s >= cfg.residual_candidate_min]
+                if len(expanded) < 2:
+                    expanded = [n for n, s in fast["residual_ranked"][:2]]
+                probe_candidates = expanded[:cfg.max_probe_candidates_expanded]
+                probe_truncated = len(expanded) > len(probe_candidates)
+                result["probe_order"] = "residual_expanded"
+            elif not single_accept and floor_candidates:
+                # order floor candidates by residual score, capped
+                rscore = dict(fast["residual_ranked"])
+                probe_candidates = sorted(
+                    floor_candidates,
+                    key=lambda n: -rscore.get(n, -1.0))[:cfg.max_probe_candidates]
+                probe_truncated = len(floor_candidates) > len(probe_candidates)
+                result["probe_order"] = "residual"
+            result["probe_candidates"] = probe_candidates
+        elif not single_accept and floor_candidates:
+            # no residual evidence (top below isolation line): floor
+            # candidates still get probed / multi-isolated
+            probe_candidates = floor_candidates[:cfg.max_probe_candidates]
+            probe_truncated = len(floor_candidates) > len(probe_candidates)
+            result["probe_candidates"] = probe_candidates
+
         # visitor: top below isolation line and nobody else over gate
-        if top_score < cfg.voiceprint_threshold and not probe_candidates:
+        if top_score < cfg.voiceprint_threshold and not floor_candidates:
             result["speakers"] = [unknown_entry(raw_asr())]
             return finish("visitor")
 
@@ -301,27 +389,31 @@ class Orchestrator:
                 result["speakers"] = [unknown_entry(raw_asr())]
                 return finish("visitor")
             kept_texts = [tr["text"] for tr in kept]
-            for tr in tracks:
-                if tr in kept or tr["verified"]:
-                    continue
-                if scores[tr["speaker"]] >= cfg.voiceprint_threshold or \
-                        self._suspicious(tr, kept_texts):
+            # residual is primary: failed candidates / truncation only
+            # degrade when kept tracks leave unexplained energy
+            resid_unexplained = (result["residual_ratio"] is not None
+                                 and result["residual_ratio"]
+                                 > cfg.residual_ratio_max)
+            if resid_unexplained:
+                for tr in tracks:
+                    if tr in kept or tr["verified"]:
+                        continue
+                    if scores[tr["speaker"]] >= cfg.voiceprint_threshold or \
+                            self._suspicious(tr, kept_texts):
+                        result["degraded"] = True
+                        result["degrade_reasons"].append(
+                            f"候选 {tr['speaker']} 原始分 {scores[tr['speaker']]} 过线但隔离"
+                            "验证未通过，疑似多人未完全分离")
+                if probe_truncated:
                     result["degraded"] = True
-                    result["degrade_reasons"].append(
-                        f"候选 {tr['speaker']} 原始分 {scores[tr['speaker']]} 过线但隔离"
-                        "验证未通过，疑似多人未完全分离")
+                    result["degrade_reasons"].append("过门控候选超过探针上限，未全部排查")
+                result["degraded"] = True
+                result["degrade_reasons"].append(
+                    f"残差能量比 {result['residual_ratio']} 过高，疑似还有未拆出说话人")
             if len(kept) >= 3:
                 result["degraded"] = True
                 result["degrade_reasons"].append(
                     f"{len(kept)} 条轨验证通过，疑似 3 人以上同时说话")
-            if probe_truncated:
-                result["degraded"] = True
-                result["degrade_reasons"].append("过门控候选超过探针上限，未全部排查")
-            if result["residual_ratio"] is not None and \
-                    result["residual_ratio"] > cfg.residual_ratio_max:
-                result["degraded"] = True
-                result["degrade_reasons"].append(
-                    f"残差能量比 {result['residual_ratio']} 过高，疑似还有未拆出说话人")
             result["speakers"] = [
                 speaker_entry(tr["speaker"], tr["text"], tr["self_score"],
                               tr["margin"], dedupe=tr.get("asr_dedupe"))
@@ -329,38 +421,16 @@ class Orchestrator:
             result["memory_eligible"] = not short and not result["degraded"]
             return finish("multi")
 
-        # probe: dominant speaker plausible; probe every candidate over
-        # gate in raw-score order, parallel chunks, early stop on verified.
-        # Dominant track rides in the first chunk when speculative.
+        # probe: dominant speaker plausible; probe candidates in
+        # residual-score order (residual evidence) or raw-score order,
+        # parallel chunks, early stop on verified. Dominant track rides
+        # in the first chunk when speculative (residual ordering puts
+        # the likely true second in the same chunk).
         workers = max(1, cfg.parallel_workers)
         tracks_by_name = {}
-        # Fast single check: only when it can save >=1 probe chunk
-        # (>=2 candidates) and the raw single-accept line is met.
-        # Runs first (window isolation ~1.5s): clean singles return
-        # without any full probe; mixes pay that 1.5s, then the
-        # dominant full track is scheduled into the probe chunks.
-        fast_ran = False
-        if single_accept and len(probe_candidates) >= 2:
-            fast_ran = True
-            fast = self._fast_single_check(top, samples)
-            timings["fast_single_check"] = fast["timing"]
-            result["fast_single_check"] = {
-                k: fast[k] for k in ("passed", "residual_ratio",
-                                     "self_score", "margin",
-                                     "window_start_s")}
-            if fast["passed"] and not probe_truncated:
-                text = raw_asr()
-                result["residual_ratio"] = fast["residual_ratio"]
-                result["speakers"] = [
-                    speaker_entry(top, text, top_score, margin)]
-                result["memory_eligible"] = not short
-                return finish("single")
         remaining = [n for n in probe_candidates if n not in tracks_by_name]
         if cfg.speculative_probe and top not in tracks_by_name:
-            # dominant track rides along: first slot normally, second
-            # slot after a fast check (first probe already done)
-            pos = 1 if fast_ran and remaining else 0
-            queue = remaining[:pos] + [top] + remaining[pos:]
+            queue = [top] + remaining
         else:
             queue = remaining
         verified_probe = None
@@ -404,20 +474,41 @@ class Orchestrator:
                 result["degrade_reasons"].append(
                     f"另有探针 {[tr['speaker'] for tr in extra]} 验证通过且内容不同，"
                     "疑似 3 人以上同时说话")
-            for tr in probed:
-                if not tr["verified"] and self._suspicious(
-                        tr, [first["text"], verified_probe["text"]]):
-                    result["degraded"] = True
-                    result["degrade_reasons"].append(
-                        f"探针 {tr['speaker']} 有未解释内容，疑似还有未拆出说话人")
-            if probe_truncated:
-                result["degraded"] = True
-                result["degrade_reasons"].append("过门控候选超过探针上限，未全部排查")
+            # third-speaker suspicion rests on unexplained residual
+            # energy after removing both tracks, not fake-probe residue
+            # or truncation alone (10-person fix)
             if result["residual_ratio"] is not None and \
                     result["residual_ratio"] > cfg.residual_ratio_max:
+                for tr in probed:
+                    if not tr["verified"] and self._suspicious(
+                            tr, [first["text"], verified_probe["text"]]):
+                        result["degrade_reasons"].append(
+                            f"探针 {tr['speaker']} 有未解释内容，疑似还有未拆出说话人")
+                if probe_truncated:
+                    result["degrade_reasons"].append(
+                        "过门控候选超过探针上限，未全部排查")
                 result["degraded"] = True
                 result["degrade_reasons"].append(
                     f"残差能量比 {result['residual_ratio']} 过高，疑似还有未拆出说话人")
+            if sim > cfg.text_similarity_max and single_accept \
+                    and first["verified"] and not extra:
+                # verified probe re-extracting the dominant content is a
+                # fake (residual expansion can surface a撞脸 candidate
+                # whose isolation verifies, e.g. solo Jules -> Maya);
+                # if the dominant track alone explains the energy, this
+                # is a single speaker
+                top_residual = self._residual_ratio(
+                    samples, [first["isolated_samples"]])
+                if top_residual is not None and \
+                        top_residual <= cfg.residual_ratio_max:
+                    result["degraded"] = False
+                    result["degrade_reasons"] = []
+                    result["residual_ratio"] = top_residual
+                    result["speakers"] = [speaker_entry(
+                        top, first["text"], first["self_score"],
+                        first["margin"], dedupe=first.get("asr_dedupe"))]
+                    result["memory_eligible"] = not short
+                    return finish("single")
             if sim > cfg.text_similarity_max or not first["verified"]:
                 # probe verified but dominant track is a fake / unverified:
                 # keep only the verified probe speaker, never label the top
@@ -439,16 +530,16 @@ class Orchestrator:
             result["memory_eligible"] = not short and not result["degraded"]
             return finish("probe")
 
-        # all probes failed: clean single vs stranger vs unseparated overlap.
-        # Clean single evidence: raw top/margin over the single-accept line,
-        # every probe track either low-self or just re-extracting the
-        # dominant content (not suspicious), residual explained by the
-        # dominant track. Strangers fail the accept line (top 0.47-0.50).
+        # all probes failed: clean single vs stranger vs unseparated
+        # overlap. Residual is primary: raw single-accept line met and
+        # full-track residual explained => single, regardless of
+        # suspicious fake-probe residue or truncation (isolation-poor /
+        # noisy singles land here). Strangers fail the accept line
+        # (top 0.47-0.50).
         text = raw_asr()
         first = tracks_by_name.get(top)
-        if first is None and fast_ran:
-            # fast check failed: need full-track residual before any
-            # clean-single accept (noisy singles pass on full residual)
+        if first is None and single_accept:
+            # need full-track residual before any clean-single accept
             first = self._isolate_and_analyze(top, samples)
             timings[f"isolate_{top}"] = first["timing"]
         if first is not None:
@@ -458,9 +549,8 @@ class Orchestrator:
                 first["timing"]["isolation_s"] + first["timing"]["embedding_s"]
                 + first["timing"]["asr_s"], 3)
         suspicious = [tr for tr in probed if self._suspicious(tr, [text])]
-        if single_accept and not suspicious and not probe_truncated and \
-                (result["residual_ratio"] is None
-                 or result["residual_ratio"] <= cfg.residual_ratio_max):
+        if single_accept and result["residual_ratio"] is not None and \
+                result["residual_ratio"] <= cfg.residual_ratio_max:
             result["speakers"] = [speaker_entry(top, text, top_score, margin)]
             result["memory_eligible"] = not short
             return finish("single")
@@ -471,14 +561,15 @@ class Orchestrator:
                 f"{cfg.single_threshold}，疑似陌生人，不归属")
             result["speakers"] = [unknown_entry(text)]
             return finish("visitor")
-        if suspicious:
-            result["degrade_reasons"].append(
-                f"探针 {[tr['speaker'] for tr in suspicious]} 有未解释内容，"
-                "疑似多人重叠未分离")
-        if probe_truncated:
-            result["degrade_reasons"].append("过门控候选超过探针上限，未全部排查")
         if result["residual_ratio"] is not None and \
                 result["residual_ratio"] > cfg.residual_ratio_max:
+            if suspicious:
+                result["degrade_reasons"].append(
+                    f"探针 {[tr['speaker'] for tr in suspicious]} 有未解释内容，"
+                    "疑似多人重叠未分离")
+            if probe_truncated:
+                result["degrade_reasons"].append(
+                    "过门控候选超过探针上限，未全部排查")
             result["degrade_reasons"].append(
                 f"残差能量比 {result['residual_ratio']} 过高，疑似还有未拆出说话人")
         if margin < cfg.single_margin:
