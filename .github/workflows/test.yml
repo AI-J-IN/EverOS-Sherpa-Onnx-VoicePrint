@@ -16,4 +16,6 @@ jobs:
         run: python tests/everos_shared_session.py --dry-run
       - name: LLM reply mock (local HTTP, no key)
         run: python tests/reply_mock.py
+      - name: Write queue unit test (mock adapter, no key)
+        run: python tests/write_queue_test.py
       # Full voice regression needs models/ + test audio (not in git); run locally.

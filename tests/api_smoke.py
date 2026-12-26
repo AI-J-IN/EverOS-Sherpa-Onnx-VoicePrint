@@ -200,28 +200,73 @@ def main():
     mem = r.get("memory") or {}
     tr = r["tracks"][0] if r.get("tracks") else {}
     if mem.get("enabled"):
-        check("memory write solo (mock)", st == 200 and mem["written"] == 1
-              and tr.get("memory_written") is True
+        # async write queue: enqueue returns immediately, worker
+        # drains to (mock) EverOS in the background
+        check("memory write solo queued (mock)", st == 200
+              and mem.get("mode") == "async" and mem.get("queued") == 1
+              and tr.get("memory_queued") is True
+              and tr.get("memory_queue_id")
               and tr.get("memory_session_id") == "sherpa-apiA",
               f"{st} {dt:.2f}s memory={mem}")
+        # Ask hits the local cache: the just-written original is
+        # answerable before extraction (transcript mentions 产品线)
+        payload = json.dumps({"speaker_id": "apiA",
+                              "question": "产品线怎么应对利润率滑坡？"}).encode()
+        st2, r2, dt2 = c.call("POST", "/api/ask", payload,
+                              "application/json")
+        local_ev = [e for e in (r2.get("evidence") or [])
+                    if e.get("source") == "local_cache"]
+        check("ask local cache hit (mock)", st2 == 200
+              and r2.get("local_cache_used", 0) >= 1 and local_ev
+              and "产品线" in local_ev[0]["text"] and r2.get("answer"),
+              f"{st2} {dt2:.2f}s local={local_ev} "
+              f"answer={r2.get('answer')}")
         st, r, dt = c.upload(
             "/api/utterance",
             {"write_memory": "true", "session_strategy": "shared",
              "session_id": "smoke-shared"},
             BASE / "aishell/mix_AB_0dB.wav")
         mem = r.get("memory") or {}
-        check("memory write shared dual (mock)",
-              st == 200 and mem.get("written") == 2
+        check("memory write shared dual queued (mock)",
+              st == 200 and mem.get("queued") == 2
               and mem.get("sessions") == ["smoke-shared"]
-              and all(t.get("memory_written") for t in r["tracks"]),
+              and all(t.get("memory_queued") for t in r["tracks"]),
               f"{st} {dt:.2f}s memory={mem}")
         st, r, dt = c.upload("/api/utterance", {"write_memory": "true"},
                              BASE / "demo_wav/voxlock-v1-room-maya.wav")
         mem = r.get("memory") or {}
         check("memory write visitor skipped (mock)",
-              st == 200 and mem.get("written") == 0
-              and not r["tracks"][0].get("memory_written"),
+              st == 200 and mem.get("queued") == 0
+              and not r["tracks"][0].get("memory_queued"),
+              f"{st} memory={mem}")
+        # sync mode still available per request
+        st, r, dt = c.upload(
+            "/api/utterance",
+            {"write_memory": "true", "write_mode": "sync"},
+            BASE / "aishell/B_test.wav")
+        mem = r.get("memory") or {}
+        check("memory write sync mode (mock)", st == 200
+              and mem.get("mode") == "sync" and mem.get("written") == 1
+              and r["tracks"][0].get("memory_written") is True,
               f"{st} {dt:.2f}s memory={mem}")
+        # worker drains the queue; status endpoint reports it
+        deadline = time.time() + 30
+        q = {}
+        while time.time() < deadline:
+            st, q, dt = c.call("GET", "/api/write_queue")
+            if q.get("pending", 1) == 0 and q.get("processing", 1) == 0:
+                break
+            time.sleep(0.2)
+        check("write queue drained (mock)", st == 200
+              and q.get("async") is True and q.get("done", 0) >= 3
+              and q.get("dead", 1) == 0 and q.get("worker_running"),
+              f"{st} pending={q.get('pending')} done={q.get('done')} "
+              f"dead={q.get('dead')}")
+        st, q, dt = c.call("GET", "/api/write_queue?status=dead")
+        check("write queue dead filter", st == 200
+              and q.get("recent") == [], f"{st} recent={q.get('recent')}")
+        st, q, dt = c.call("GET", "/api/write_queue?status=bogus")
+        check("write queue bad status 400", st == 400, f"{st}")
     else:
         check("memory write disabled without key",
               st == 200 and mem.get("requested") and not mem.get("enabled")
@@ -315,8 +360,8 @@ def main():
     mem = r.get("memory") or {}
     check("claim guest new speaker", st == 200 and r.get("claimed")
           and r.get("created_speaker") and r.get("utterances")
-          and (mem.get("written", 0) >= 1 if mem.get("enabled")
-               else mem.get("enabled") is False),
+          and ((mem.get("queued", 0) + mem.get("written", 0)) >= 1
+               if mem.get("enabled") else mem.get("enabled") is False),
           f"{st} {dt:.2f}s memory={mem}")
     st, r, dt = c.call("GET", "/api/guests")
     check("guest gone after claim", st == 200 and r.get("count") == 0,

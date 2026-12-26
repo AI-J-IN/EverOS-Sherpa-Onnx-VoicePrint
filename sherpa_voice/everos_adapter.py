@@ -122,6 +122,23 @@ class EverOSAdapter:
         return {"written": True, "reason": None,
                 "elapsed_s": result["elapsed_s"], "data": result["data"]}
 
+    def write_messages(self, session_id, messages, async_mode=False):
+        """批量写同一 session 的多条消息（异步队列 worker 用）。
+
+        messages: [{sender_id, role, timestamp, content, sender_name?}]
+        一次 add 请求带多条，减少抽取调用轮次；flush 由调用方做。
+        """
+        if not messages:
+            return {"written": False, "reason": "empty",
+                    "elapsed_s": 0.0, "data": None}
+        result = self._post("/api/v2/memory/add", {
+            "session_id": session_id,
+            "messages": messages,
+            "async_mode": async_mode,
+        })
+        return {"written": True, "reason": None, "count": len(messages),
+                "elapsed_s": result["elapsed_s"], "data": result["data"]}
+
     def flush(self, session_id):
         """强制抽取该 session 的缓冲消息（会话结束时调用）。"""
         return self._post("/api/v2/memory/flush",

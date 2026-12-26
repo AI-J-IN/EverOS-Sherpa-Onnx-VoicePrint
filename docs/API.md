@@ -130,14 +130,29 @@ curl -X POST http://127.0.0.1:8766/api/utterance -F audio=@mix.wav
 疑似重叠未分离、只返回占优者（不入记忆）。注册表为空 → 409。
 
 可选记忆写入（EverOS）：服务环境变量设 `EVEROS_API_KEY` 后，请求加
-`write_memory=true` 即把 `memory_eligible` 的轨按人写入 EverOS 并 flush；
+`write_memory=true` 即把 `memory_eligible` 的轨按人写入 EverOS；
 `session_strategy=per_user`（默认，每人一个 `sherpa-<speaker_id>` session，
 记忆按人隔离）或 `shared`（同一 session，参与者互相可见；可传
-`session_id` 指定）。响应每轨增加 `memory_written`/`memory_session_id`，
-顶层增加 `memory{requested,enabled,session_strategy,written,skipped,
-sessions,errors}`。未设 key 时 `enabled=false`、不写入；未传
-`write_memory` 时行为与响应不变。写入失败只记在 `memory.errors`，
-不影响识别结果。`EVEROS_BASE_URL` 可指向自托管 EverOS。
+`session_id` 指定）。未设 key 时 `enabled=false`、不写入；未传
+`write_memory` 时行为与响应不变。`EVEROS_BASE_URL` 可指向自托管 EverOS。
+
+**异步写入队列（默认）**：自托管 EverOS 抽取要多轮串行调用远程
+LLM，实测 100 条事实写入 930–1455s，同步写会卡住语音请求。
+默认 `write_memory` 只把 eligible 轨落本地 SQLite 队列
+（`data/write_queue.db`，毫秒返回，轨上带
+`memory_queued`/`memory_queue_id`，顶层 `memory{mode:"async",
+queued,deduped,skipped,sessions}`），后台 worker 按 session
+批量 add+flush 消化，失败指数退避重试、超限标 `dead` 可查；
+同 speaker+session+文本 10 分钟内去重；重启后 pending/processing
+自动恢复消化。`GET /api/write_queue`（可带 `?status=pending|
+processing|done|dead&limit=N`）查队列状态与最近记录。
+同步模式保留：请求传 `write_mode=sync`，或服务设
+`SHERPA_VOICE_WRITE_ASYNC=0` 全局切回同步 add+flush
+（响应 `memory{mode:"sync",written,...}`，轨上 `memory_written`）。
+队列相关环境变量：`SHERPA_VOICE_WRITE_QUEUE`（DB 路径）、
+`SHERPA_VOICE_WRITE_QUEUE_MAX_RETRIES`（默认 5）、
+`SHERPA_VOICE_WRITE_QUEUE_BACKOFF_S`（默认 2，指数退避上限 300s）、
+`SHERPA_VOICE_CACHE_PER_SPEAKER`（Ask 本地缓存扫描条数，默认 50）。
 
 ```bash
 EVEROS_API_KEY=... scripts/run_service.sh   # 或 sherpa_voice/run_service.sh
@@ -190,16 +205,26 @@ query 并传给 LLM（前端自动带）。
 
 响应：`{enabled, refused, speaker_id, name, question,
 previous_question, answer, answer_source, evidence[], evidence_gate,
-recognition}`。
-`evidence` 为依据 episodes（`text`/`timestamp`/`score`，有则带）。
+local_cache_used, recognition}`。
+`evidence` 为依据（`text`/`timestamp`/`score`/`source`）：
+`source="everos"` 是 EverOS 抽取后记忆，`source="local_cache"`
+是本地写入队列里的最近原文——刚说的话还没被 EverOS 抽取完
+也能立刻答（按原文 bigram 相关性过滤、按说话人隔离）。
+EverOS 检索失败但本地缓存命中时仍用缓存作答
+（`search_error` 带原因）。
 无命中时 `answer="我还没有这条记忆。"`、`answer_source="none"`。
 
 **证据硬门控**：EverOS 对无命中问题也会返回低分依据。依据相关度
-top 低于 `ASK_MIN_EVIDENCE_SCORE`（默认 0.15；校准：真实实测命中
-top 0.318–0.933、无命中 top 0.063）时直接拒答、不调 LLM，
+top 低于 `ASK_MIN_EVIDENCE_SCORE` 时直接拒答、不调 LLM，
 `answer_source="gated"`、`evidence=[]`，`evidence_gate` 给出
-`{min_score, top_score, kept, gated_out}`。过线时低于线的依据条目
-也不进答案；无 score 的依据无法门控、保留。
+`{min_score, top_score, kept, gated_out, local_cache_kept}`。
+过线时低于线的依据条目也不进答案；无 score 的依据无法门控、保留；
+本地缓存证据不走这条线（自有相关性过滤）。
+门控线随后端/抽取模型变，须按部署校准：EverOS Cloud 默认
+0.15（校准：命中 top 0.318–0.933、无命中 top 0.063）；自托管 +
+deepseek-flash 抽取建议 0.17–0.18（实测命中最低 0.207、无答案
+最高 0.148）；自托管 + glm 抽取分数更低（命中低至 0.129），
+需约 0.10–0.12 量级并扩样复核。
 未设 `EVEROS_API_KEY` 时 `enabled=false`、`answer=null`（录音模式
 仍返回识别结果）。
 

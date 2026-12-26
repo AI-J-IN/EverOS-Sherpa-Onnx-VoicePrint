@@ -79,8 +79,8 @@
 |---|---|---|
 | 声纹注册（多参考音+质量门） | ✅ | 每人多条参考音平均，带噪/过短拦截 |
 | 双人叠音拆轨+转写 | ✅ | 多候选探针，CER 0.66% |
-| EverOS 按人写入 | ✅ | `write_memory=true`，eligible 门控，per-user/shared session |
-| 记忆检索问答 Ask | ✅ | `POST /api/ask` 录音认人后按人检索，访客拒答不检索；文本模式需指定已注册 speaker_id；答案带依据 episodes；依据相关度硬门控（默认 0.15）无命中直接拒答不调 LLM |
+| EverOS 按人写入 | ✅ | `write_memory=true`，eligible 门控，per-user/shared session；默认异步队列（本地 SQLite 落盘毫秒返回、后台批量消化+退避重试+重启恢复，`GET /api/write_queue` 查状态），`write_mode=sync` 可切同步 |
+| 记忆检索问答 Ask | ✅ | `POST /api/ask` 录音认人后按人检索，访客拒答不检索；文本模式需指定已注册 speaker_id；答案带依据 episodes；依据相关度硬门控（Cloud 默认 0.15、自托管 deepseek 抽取建议 0.17–0.18）无命中直接拒答不调 LLM；合并本地最近原文缓存，刚说的话未抽取完也能答 |
 | 语音回复 | ✅ | 前端浏览器 `speechSynthesis` 朗读（中文语音优先，依赖本机语音），Stop/Esc/开口打断，90 秒短追问带上下文 |
 | LLM 综合回复 | ✅（可选） | `REPLY_BASE_URL/REPLY_MODEL/REPLY_API_KEY` 接 OpenAI 兼容端点（如 Ollama）综合多条记忆；失败回退摘要拼接 |
 | 交接单 handoff | ✅ | `POST /api/handoff` 按人汇总记忆生成 Markdown，前端可下载；只含个人记忆，团队知识库/Agent 案例暂无数据源 |

@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **异步写入队列 + 本地缓存**：`write_memory=true` 默认走本地
+  SQLite 队列（毫秒落盘返回，后台 worker 按 session 批量
+  add+flush、指数退避重试、超限标 dead、重启恢复、10 分钟去重），
+  解决自托管 EverOS 抽取分钟级延迟（100 条实测 930–1455s）
+  卡语音请求；`GET /api/write_queue` 查 pending/done/dead，
+  `write_mode=sync` / `SHERPA_VOICE_WRITE_ASYNC=0` 保留同步模式。
+  Ask 合并本地最近原文缓存（`source="local_cache"`），刚说的话
+  未抽取完也能答。真实小测（自托管 + deepseek-flash 抽取）：
+  3 条事实 enqueue 0.41ms 返回、未消化时 Ask 1.51s 靠本地缓存
+  答对、后台 94s 消化后 EverOS 可查。门控线文档补充自托管
+  deepseek 抽取建议 `ASK_MIN_EVIDENCE_SCORE=0.17~0.18`
+  （Cloud 默认 0.15 不变）。
+
 ### 修复
 
 - **未注册者污染个人记忆**：eligible 前加分窗门——2s 窗声纹

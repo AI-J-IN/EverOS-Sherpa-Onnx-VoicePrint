@@ -65,6 +65,7 @@ from .registry import Registry
 from .everos_adapter import EverOSAdapter, EverOSError
 from .replies import (DEFAULT_MIN_EVIDENCE_SCORE, LLMReplyClient,
                       build_answer, extract_evidence, gate_evidence)
+from .write_queue import WriteQueue
 
 PKG_DIR = Path(__file__).resolve().parent
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
@@ -103,6 +104,19 @@ class ServiceConfig:
     reply_mock: bool = False          # test only: canned LLM reply
     reply_mock_fail: bool = False     # test only: LLM always fails -> fallback
     ask_min_evidence_score: float = DEFAULT_MIN_EVIDENCE_SCORE  # hard gate
+    # Async memory write queue + local recent-text cache (2026-12-26):
+    # self-hosted EverOS extraction is minutes-scale (100 facts =
+    # 930-1455s measured), so write_memory enqueues to local SQLite
+    # (ms) and a background worker drains to EverOS with backoff
+    # retry. Ask merges un-extracted local originals as evidence.
+    # SHERPA_VOICE_WRITE_ASYNC=0 restores synchronous writes.
+    write_async: bool = True
+    write_queue_path: Path = None     # None = data_dir/write_queue.db
+    write_queue_max_retries: int = 5
+    write_queue_backoff_s: float = 2.0
+    write_queue_batch: int = 20
+    write_queue_autostart: bool = True  # tests may start manually
+    cache_per_speaker: int = 50       # recent originals scanned in Ask
     guests_path: Path = None          # None = data_dir/guests.json
     guest_match_threshold: float = 0.55  # unknown->existing guest merge line
     guest_min_duration_s: float = 2.0    # shorter: embedding too unreliable
@@ -137,6 +151,18 @@ class ServiceConfig:
         cfg.reply_mock_fail = truthy(env.get("SHERPA_VOICE_REPLY_MOCK_FAIL", ""))
         if env.get("ASK_MIN_EVIDENCE_SCORE"):
             cfg.ask_min_evidence_score = float(env["ASK_MIN_EVIDENCE_SCORE"])
+        if env.get("SHERPA_VOICE_WRITE_ASYNC") is not None:
+            cfg.write_async = truthy(env["SHERPA_VOICE_WRITE_ASYNC"])
+        if env.get("SHERPA_VOICE_WRITE_QUEUE"):
+            cfg.write_queue_path = Path(env["SHERPA_VOICE_WRITE_QUEUE"])
+        if env.get("SHERPA_VOICE_WRITE_QUEUE_MAX_RETRIES"):
+            cfg.write_queue_max_retries = int(
+                env["SHERPA_VOICE_WRITE_QUEUE_MAX_RETRIES"])
+        if env.get("SHERPA_VOICE_WRITE_QUEUE_BACKOFF_S"):
+            cfg.write_queue_backoff_s = float(
+                env["SHERPA_VOICE_WRITE_QUEUE_BACKOFF_S"])
+        if env.get("SHERPA_VOICE_CACHE_PER_SPEAKER"):
+            cfg.cache_per_speaker = int(env["SHERPA_VOICE_CACHE_PER_SPEAKER"])
         if env.get("SHERPA_VOICE_GUESTS"):
             cfg.guests_path = Path(env["SHERPA_VOICE_GUESTS"])
         if env.get("SHERPA_VOICE_WEB_DIR"):
@@ -297,6 +323,15 @@ class VoiceService:
         self._guest_count = len(self.guests.guests)  # health, lock-free
         self.everos_adapter = everos_adapter  # injectable for tests
         self._everos_calls = []               # mock-mode call log (tests)
+        self.write_queue = WriteQueue(
+            self.cfg.write_queue_path
+            or self.cfg.data_dir / "write_queue.db",
+            max_retries=self.cfg.write_queue_max_retries,
+            backoff_base_s=self.cfg.write_queue_backoff_s,
+            batch_size=self.cfg.write_queue_batch,
+            cache_per_speaker=self.cfg.cache_per_speaker)
+        if self.cfg.write_async and self.cfg.write_queue_autostart:
+            self.write_queue.start_worker(self._get_everos_adapter)
         self.started_at = time.time()
         self._state_lock = threading.RLock()   # registry + inference
         self._speaker_count = len(self.registry.speakers)  # health, lock-free
@@ -307,8 +342,14 @@ class VoiceService:
             thread_name_prefix="sherpa-infer")
 
     def close(self):
+        self.write_queue.close()
         self._executor.shutdown(wait=True)
         self.orch.close()
+
+    def write_queue_status(self, status=None, limit=20):
+        return {"async": self.cfg.write_async,
+                **self.write_queue.stats(),
+                "recent": self.write_queue.recent_rows(status, limit)}
 
     # -- inference gate ----------------------------------------------------
     def _run_gated(self, fn):
@@ -429,11 +470,15 @@ class VoiceService:
         """Write eligible tracks to EverOS when requested.
 
         fields: write_memory=true, session_strategy=per_user|shared
-        (default per_user), session_id optional (shared strategy).
-        Mutates tracks with memory_written/memory_session_id and
-        returns a summary dict, or None when not requested (response
-        shape unchanged). Write failures are per-track, never fail
-        the utterance request.
+        (default per_user), session_id optional (shared strategy),
+        write_mode=async|sync (default: cfg.write_async, async).
+        Async: eligible tracks land in the local SQLite queue in
+        milliseconds (track gets memory_queued/memory_queue_id,
+        summary.queued counts them) and the background worker
+        drains to EverOS with retry; the originals double as the
+        Ask local cache. Sync: previous behaviour, add+flush inline.
+        Mutates tracks and returns a summary dict, or None when not
+        requested. Failures never fail the utterance request.
         """
         if not truthy(fields.get("write_memory", "")):
             return None
@@ -441,11 +486,18 @@ class VoiceService:
         if strategy not in ("per_user", "shared"):
             raise ApiError(400, "bad_session_strategy",
                            "session_strategy 只能是 per_user 或 shared")
+        mode = (fields.get("write_mode") or "").strip().lower()
+        if mode not in ("", "async", "sync"):
+            raise ApiError(400, "bad_write_mode",
+                           "write_mode 只能是 async 或 sync")
+        use_async = self.cfg.write_async if not mode else mode == "async"
         adapter = self._get_everos_adapter()
         shared_session = (fields.get("session_id") or "").strip() or \
             f"sherpa-shared-{uuid.uuid4().hex[:8]}"
         summary = {"requested": True, "enabled": adapter is not None,
+                   "mode": "async" if use_async else "sync",
                    "session_strategy": strategy, "written": 0,
+                   "queued": 0, "deduped": 0,
                    "skipped": 0, "errors": []}
         if adapter is None:
             summary["reason"] = "EVEROS_API_KEY 未设置，记忆写入未启用"
@@ -455,9 +507,23 @@ class VoiceService:
                 session_id = (shared_session if strategy == "shared"
                               else f"sherpa-{tr['speaker_id']}")
                 tr["memory_session_id"] = session_id if tr["speaker_id"] else None
+                tr["memory_written"] = False
+                tr["memory_queued"] = False
                 if adapter is None or not tr["memory_eligible"]:
-                    tr["memory_written"] = False
                     summary["skipped"] += 1
+                    continue
+                if use_async:
+                    res = self.write_queue.enqueue(
+                        tr["speaker_id"], tr["text"], session_id,
+                        speaker_name=tr["name"])
+                    tr["memory_queued"] = bool(res["queued"])
+                    tr["memory_queue_id"] = res["id"]
+                    if res["queued"]:
+                        summary["queued"] += 1
+                        summary["deduped"] += 1 if res["deduped"] else 0
+                        sessions_used.add(session_id)
+                    else:
+                        summary["skipped"] += 1
                     continue
                 try:
                     res = adapter.write_utterance(
@@ -470,16 +536,16 @@ class VoiceService:
                     else:
                         summary["skipped"] += 1
                 except EverOSError as e:
-                    tr["memory_written"] = False
                     tr["memory_error"] = str(e)
                     summary["errors"].append(
                         {"speaker_id": tr["speaker_id"], "error": str(e)})
-        for session_id in sorted(sessions_used):
-            try:
-                adapter.flush(session_id)
-            except EverOSError as e:
-                summary["errors"].append(
-                    {"session_id": session_id, "error": f"flush: {e}"})
+        if not use_async:
+            for session_id in sorted(sessions_used):
+                try:
+                    adapter.flush(session_id)
+                except EverOSError as e:
+                    summary["errors"].append(
+                        {"session_id": session_id, "error": f"flush: {e}"})
         summary["sessions"] = sorted(sessions_used)
         return summary
 
@@ -614,15 +680,27 @@ class VoiceService:
                     if strategy == "shared" else f"sherpa-{speaker_id}"
                 memory = {"requested": True,
                           "enabled": adapter is not None,
+                          "mode": "async" if self.cfg.write_async
+                          else "sync",
                           "session_strategy": strategy,
                           "session_id": session_id,
-                          "written": 0, "skipped": 0, "errors": []}
+                          "written": 0, "queued": 0,
+                          "skipped": 0, "errors": []}
                 if adapter is None:
                     memory["reason"] = "EVEROS_API_KEY 未设置，暂存文本未写入"
                 else:
                     for utt in utterances:
                         if utt.get("duration_s", 0) < 3.0:
                             memory["skipped"] += 1
+                            continue
+                        if self.cfg.write_async:
+                            res = self.write_queue.enqueue(
+                                speaker_id, utt["text"], session_id,
+                                speaker_name=name)
+                            if res["queued"]:
+                                memory["queued"] += 1
+                            else:
+                                memory["skipped"] += 1
                             continue
                         try:
                             res = adapter.write_utterance(
@@ -676,6 +754,8 @@ class VoiceService:
                        else "energy-fallback"},
             "registered_speakers": self._speaker_count,
             "pending_guests": self._guest_count,
+            "write_async": self.cfg.write_async,
+            "write_queue": self.write_queue.stats(),
             "parallel_workers": self.orch.cfg.parallel_workers,
             "auth_enabled": bool(self.cfg.token),
             "everos_write_configured": bool(self.cfg.everos_api_key
@@ -916,37 +996,68 @@ class VoiceService:
                                f"speaker_id {speaker_id} 未注册")
         info = self.registry.speakers.get(speaker_id) or {}
         name = info.get("name") or speaker_id
+        search_query = f"{previous} {question}" if previous else question
+        # local recent-originals cache: just-spoken facts that EverOS
+        # extraction has not digested yet are answerable immediately
+        local_evidence = self.write_queue.cache_evidence(
+            speaker_id, search_query)
         adapter = self._get_everos_adapter()
-        if adapter is None:
+        if adapter is None and not local_evidence:
             return {"enabled": False, "refused": False,
                     "reason": "EVEROS_API_KEY 未设置，记忆问答未启用",
                     "speaker_id": speaker_id, "name": name,
                     "question": question, "answer": None, "evidence": [],
                     "recognition": recognition}
-        search_query = f"{previous} {question}" if previous else question
-        try:
-            result = adapter.search_memory(speaker_id, search_query,
-                                           method="hybrid", top_k=5)
-        except EverOSError as e:
-            raise ApiError(502, "everos_error", f"EverOS 检索失败：{e}")
-        raw_evidence = extract_evidence(result)
+        raw_evidence, search_elapsed, search_error = [], None, None
+        if adapter is not None:
+            try:
+                result = adapter.search_memory(speaker_id, search_query,
+                                               method="hybrid", top_k=5)
+                search_elapsed = result.get("elapsed_s")
+                raw_evidence = extract_evidence(result)
+                for e in raw_evidence:
+                    e.setdefault("source", "everos")
+            except EverOSError as e:
+                if not local_evidence:
+                    raise ApiError(502, "everos_error",
+                                   f"EverOS 检索失败：{e}")
+                search_error = str(e)  # local cache still answers
         evidence, gated_out, top_score = gate_evidence(
             raw_evidence, self.cfg.ask_min_evidence_score)
-        answer, source = build_answer(
-            question, raw_evidence, llm_client=self._get_llm_client(),
-            previous_question=previous, speaker_name=name,
-            min_evidence_score=self.cfg.ask_min_evidence_score)
+        # merge: local originals first (freshest), drop EverOS items
+        # that merely restate a cached original
+        local_texts = [e["text"] for e in local_evidence]
+        merged = local_evidence + [
+            e for e in evidence
+            if not any(e["text"] in t or t in e["text"]
+                       for t in local_texts)]
+        if merged:
+            # gate already applied to EverOS evidence; local evidence
+            # passed its own relevance filter, so do not re-gate
+            answer, source = build_answer(
+                question, merged, llm_client=self._get_llm_client(),
+                previous_question=previous, speaker_name=name,
+                min_evidence_score=0)
+        elif raw_evidence:
+            answer, source = build_answer(
+                question, raw_evidence,
+                min_evidence_score=self.cfg.ask_min_evidence_score)
+        else:
+            answer, source = build_answer(question, [])
         return {"enabled": True, "refused": False,
                 "speaker_id": speaker_id, "name": name,
                 "question": question,
                 "previous_question": previous,
                 "answer": answer, "answer_source": source,
-                "evidence": evidence,
+                "evidence": merged,
+                "local_cache_used": len(local_evidence),
                 "evidence_gate": {
                     "min_score": self.cfg.ask_min_evidence_score,
                     "top_score": top_score, "kept": len(evidence),
-                    "gated_out": gated_out},
-                "search_elapsed_s": result.get("elapsed_s"),
+                    "gated_out": gated_out,
+                    "local_cache_kept": len(local_evidence)},
+                "search_elapsed_s": search_elapsed,
+                "search_error": search_error,
                 "recognition": recognition}
 
     # -- Handoff: per-speaker memory summary as Markdown --------------------
@@ -1145,6 +1256,19 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/speakers" and method == "GET":
             return 200, svc.list_speakers()
+        if path == "/api/write_queue" and method == "GET":
+            from urllib.parse import parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            status = (qs.get("status") or [None])[0]
+            if status not in (None, "pending", "processing",
+                              "done", "dead"):
+                raise ApiError(400, "bad_status",
+                               "status 只能是 pending/processing/done/dead")
+            try:
+                limit = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                raise ApiError(400, "bad_limit", "limit 需为整数")
+            return 200, svc.write_queue_status(status, limit)
         if path == "/api/guests" and method == "GET":
             return 200, svc.list_guests()
         if path.startswith("/api/guests/") and method == "DELETE":

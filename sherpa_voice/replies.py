@@ -17,6 +17,15 @@ top 低于线直接拒答、不调 LLM（answer_source="gated"）；过线时低
 线的依据条目也不进 LLM 提示词/摘要。无 score 的依据无法门控、保留
 （EverOS get 路径可能无分）。线可用 ASK_MIN_EVIDENCE_SCORE 覆盖；
 样本仅 4 问，换记忆规模/检索方法后须复核。
+
+门控线随后端/抽取模型变（2026-12-26 自托管对比实测）：
+- EverOS Cloud：默认 0.15（上文校准）。
+- 自托管 + deepseek-flash 抽取：命中 top 最低 0.207、无答案
+  top 最高 0.148，分离干净，建议 ASK_MIN_EVIDENCE_SCORE=0.17~0.18。
+- 自托管 + glm 抽取：命中 top 低至 0.129，0.15 会误拦，
+  需降到约 0.10~0.12 量级并扩样复核。
+本地缓存证据（source="local_cache"）不走这条线：它按原文
+bigram 相关性单独过滤（write_queue.cache_min_relevance）。
 """
 import json
 import os
