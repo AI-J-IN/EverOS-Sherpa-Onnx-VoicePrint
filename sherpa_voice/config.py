@@ -14,6 +14,20 @@ class Config:
     sensevoice_dir: Path = MODELS / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
     voxlock_dir: Path = MODELS / "voxlock-v2-sherpa"
     silero_vad_model: Path = MODELS / "silero_vad.onnx"
+    # Speaker diarization for long audio (2026-12-27): pyannote
+    # segmentation-3.0 ONNX (k2-fsa conversion, MIT, 5.8MB) + CAM++
+    # embedding + FastClustering. Threshold 0.5 measured on AliMeeting
+    # 60s far-field: 4/4 clusters, DER 29.0% (21.9% collar 0.25);
+    # 0.3 over-splits (9 clusters), 0.7 merges to 3. Missing model or
+    # diarization_enabled=False -> process_long falls back to VAD.
+    diarization_model: Path = (MODELS / "sherpa-onnx-pyannote-"
+                               "segmentation-3-0" / "model.onnx")
+    diarization_enabled: bool = True
+    diarization_clustering_threshold: float = 0.5
+    diarization_min_duration_on_s: float = 0.3
+    diarization_min_duration_off_s: float = 0.5
+    diarization_merge_gap_s: float = 0.5   # merge same-cluster neighbours
+    diarization_max_chunk_s: float = 6.0  # same as VAD max_chunk_s: segment semantics unchanged  # split long diar segments
     num_threads: int = 1
     # per-model ONNX intra-op threads; None -> num_threads. On the 1.5-CPU
     # VM, parallel tracks (below) already use the quota, so 1/model wins;

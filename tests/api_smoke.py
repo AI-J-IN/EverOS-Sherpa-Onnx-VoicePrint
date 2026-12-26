@@ -212,10 +212,14 @@ def main():
 
     st, r, dt = c.upload("/api/process_long", {},
                          BASE / "results/four_person/audio/mix4_staggered.wav")
-    check("process_long staggered", st == 200 and len(r["segments"]) >= 2,
-          f"{st} {dt:.2f}s vad={r.get('vad_backend')} "
+    check("process_long staggered", st == 200 and len(r["segments"]) >= 2
+          and r.get("segmentation_backend") in ("diarization", "vad")
+          and len(r.get("timeline") or []) >= 2,
+          f"{st} {dt:.2f}s backend={r.get('segmentation_backend')} "
+          f"diarization={r.get('diarization')} "
           f"recognized={r.get('recognized_speaker_ids')} "
-          f"segments={len(r.get('segments', []))}")
+          f"segments={len(r.get('segments', []))} "
+          f"timeline={[(e['label'], e['start_s']) for e in r.get('timeline', [])]}")
 
     # Long single dictation with one transient weak/noisy stretch
     # must stay eligible (eligible-gate persistence fix): A_test x4
@@ -422,7 +426,9 @@ def main():
     # Guests: visitor utterances above were stashed; claim binds them
     st, r, dt = c.call("GET", "/api/guests")
     guests = r.get("guests") or []
-    check("list guests", st == 200 and len(guests) == 1
+    # diarization long-audio path also stashes unregistered clusters as
+    # separate guests, so count is >=1 (visitor utterance + long audio)
+    check("list guests", st == 200 and len(guests) >= 1
           and guests[0]["utterance_count"] >= 1
           and "embedding" not in guests[0],
           f"{st} guests={[(g['guest_id'], g['utterance_count']) for g in guests]}")
@@ -437,7 +443,8 @@ def main():
           and (mem.get("queued", 0) + mem.get("written", 0)) >= 1,
           f"{st} {dt:.2f}s memory={mem}")
     st, r, dt = c.call("GET", "/api/guests")
-    check("guest gone after claim", st == 200 and r.get("count") == 0,
+    check("guest gone after claim", st == 200
+          and r.get("count") == len(guests) - 1,
           f"{st} count={r.get('count')}")
     st, r, dt = c.call("POST", f"/api/guests/{guest_id}/claim",
                        payload, "application/json")

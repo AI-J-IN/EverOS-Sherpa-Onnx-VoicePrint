@@ -448,6 +448,8 @@ class VoiceService:
                 "margin": sp["margin"],
                 "verified": sp["verified"],
                 "visitor": bool(sp.get("visitor")),
+                "guest_label": (seg.get("guest_label")
+                                if not sid else None),
                 "memory_eligible": bool(seg["memory_eligible"]
                                         and sp["verified"] and sid),
                 "degraded": seg["degraded"],
@@ -463,7 +465,8 @@ class VoiceService:
             "timings") if k in seg}
         out["top_speaker_id"] = out.pop("top", None)
         out["second_speaker_id"] = out.pop("second", None)
-        for opt in ("probe", "probes", "probe_candidates", "single_accept",
+        for opt in ("cluster", "guest_label", "overlap",
+                    "probe", "probes", "probe_candidates", "single_accept",
                     "asr_dedupe", "degraded_reason", "eligible_gate",
                     "fast_single_check",
                     "candidate_tracks", "track_text_similarity"):
@@ -611,6 +614,8 @@ class VoiceService:
         Annotates the track with guest_id; returns captured guest ids.
         Caller must hold the state lock (inside _run_gated)."""
         captured = []
+        label_to_guest = {}
+        guest_to_label = {}
         for seg in shaped_segments:
             tracks = seg["tracks"]
             if seg["path"] not in ("visitor", "single_degraded"):
@@ -628,8 +633,15 @@ class VoiceService:
             if len(clip) < int(self.cfg.guest_min_duration_s * SR):
                 continue
             emb, _ = self.engine.embedding(clip, SR)
-            guest_id, score = self.guests.find_match(
-                emb, self.cfg.guest_match_threshold)
+            label = seg.get("guest_label")
+            if label and label in label_to_guest:
+                guest_id, score = label_to_guest[label], None
+            else:
+                guest_id, score = self.guests.find_match(
+                    emb, self.cfg.guest_match_threshold)
+                if (guest_id is not None and label
+                        and guest_to_label.get(guest_id) not in (None, label)):
+                    guest_id = None  # another cluster's guest: keep separate
             created = False
             if guest_id is None:
                 guest_dir = self.cfg.data_dir / "guests"
@@ -646,6 +658,9 @@ class VoiceService:
                 tmp.replace(ref_path)
                 self.guests.guests[guest_id]["reference_path"] = str(ref_path)
                 created = True
+            if label:
+                label_to_guest[label] = guest_id
+                guest_to_label[guest_id] = label
             self.guests.add_utterance(guest_id, text, duration,
                                       embedding=emb)
             self._guest_count = len(self.guests.guests)
@@ -804,7 +819,9 @@ class VoiceService:
                        "isolation": "VoxLock v2 (sherpa export)",
                        "vad": "Silero" if Path(
                            self.orch.cfg.silero_vad_model).exists()
-                       else "energy-fallback"},
+                       else "energy-fallback",
+                       "diarization": "pyannote-segmentation-3.0 ONNX"
+                       if self.orch.diarizer.available() else None},
             "registered_speakers": self._speaker_count,
             "pending_guests": self._guest_count,
             "write_async": self.cfg.write_async,
@@ -955,7 +972,25 @@ class VoiceService:
                             "start_s": seg["start_s"], "end_s": seg["end_s"],
                             "text": tr["text"],
                             "memory_eligible": tr["memory_eligible"]})
+            guest_id_by_label = {}
+            for seg in segments:
+                for tr in seg["tracks"]:
+                    if tr.get("guest_label") and tr.get("guest_id"):
+                        guest_id_by_label[tr["guest_label"]] = tr["guest_id"]
+            timeline = []
+            for e in result.get("timeline", []):
+                info = self.registry.speakers.get(e["speaker"]) or {}
+                timeline.append({
+                    **e,
+                    "speaker_id": e["speaker"],
+                    "name": (info.get("name") or e["speaker"])
+                    if e["speaker"] else e["label"],
+                    "guest_id": guest_id_by_label.get(e["label"])
+                    if not e["speaker"] else None})
             out = {"vad_backend": result["vad_backend"],
+                   "segmentation_backend": result["segmentation_backend"],
+                   "diarization": result["diarization"],
+                   "timeline": timeline,
                    "duration_s": result["duration_s"],
                    "segments": segments, "speakers": speakers,
                    "recognized_speaker_ids": result["recognized_speakers"],

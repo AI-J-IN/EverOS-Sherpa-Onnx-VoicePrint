@@ -181,14 +181,22 @@ curl -X POST http://127.0.0.1:8766/api/utterance \
 
 ### POST /api/process_long
 
-长音频（≤600s）：Silero VAD 分段 → 逐段编排 → 带时间戳合并。
+长音频（≤600s）：说话人日志（diarization，pyannote segmentation-3.0
+ONNX + CAM++ 聚类）分段 → 逐段编排（声纹匹配/叠音探针/污染门不变）
+→ 带时间戳合并。轮流说无停顿也能分段；未注册簇标 `访客1/访客2/…`
+（同一录音内稳定）并分开暂存待认领。diarization 模型缺失或
+`diarization_enabled=False` 时自动回退 Silero/能量 VAD。
 
 ```bash
 curl -X POST http://127.0.0.1:8766/api/process_long -F audio=@meeting.wav
 ```
-返回 `vad_backend`、`duration_s`、`segments[]`（每段同 utterance 结构 +
-`start_s/end_s`）、`speakers{}`（按人汇总发言）、
-`recognized_speaker_ids`、`elapsed_s`。
+返回 `segmentation_backend`（`diarization`/`vad`）、`diarization`
+（簇数/耗时/访客标签映射，VAD 路径为 null）、`vad_backend`
+（diarization 路径为 null）、`timeline[]`（按时间排序的逐人文本：
+`start_s/end_s/speaker_id/name/label/cluster/overlap/text/
+memory_eligible/guest_id`）、`duration_s`、`segments[]`（每段同
+utterance 结构 + `start_s/end_s/cluster/guest_label/overlap`）、
+`speakers{}`（按人汇总发言）、`recognized_speaker_ids`、`elapsed_s`。
 
 ### POST /api/quality
 

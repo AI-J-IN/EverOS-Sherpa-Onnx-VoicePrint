@@ -71,6 +71,7 @@ import numpy as np
 
 from .audio_utils import SR, cosine, normalize_text, text_similarity
 from .config import Config
+from .diarization import Diarizer
 from .vad import segment_audio
 
 
@@ -82,6 +83,7 @@ class Orchestrator:
         self.log_path = Path(log_path) if log_path else None
         self.log = []
         self._log_lock = threading.Lock()
+        self.diarizer = Diarizer(self.cfg)
         workers = max(1, self.cfg.parallel_workers)
         self._pool = (ThreadPoolExecutor(max_workers=workers,
                                          thread_name_prefix="sherpa-track")
@@ -752,22 +754,114 @@ class Orchestrator:
         result["speakers"] = [unknown_entry(text)]
         return finish("probe_degraded")
 
-    # ---- long audio: VAD segment -> per-segment orchestration -------------
-    def process_long(self, samples, sr=SR):
+    # ---- long audio: diarization/VAD segment -> per-segment orchestration --
+    def _diarization_chunks(self, samples, sr):
+        """Diarization segments merged/chunked for process_segment, or
+        None to fall back to VAD (model missing, disabled, or failure).
+        Overlapping clusters keep separate chunks (marked overlap);
+        identity/eligibility is still decided per chunk downstream."""
+        diar = self.diarizer.process(samples, sr)
+        if not diar:
+            return None, None
+        cfg = self.cfg
+        merged = []
+        for s in diar["segments"]:
+            if (merged and merged[-1]["cluster"] == s["cluster"]
+                    and s["start_s"] - merged[-1]["end_s"]
+                    <= cfg.diarization_merge_gap_s):
+                merged[-1]["end_s"] = max(merged[-1]["end_s"], s["end_s"])
+            else:
+                merged.append(dict(s))
+        chunks = []
+        for s in merged:
+            t = s["start_s"]
+            while s["end_s"] - t > cfg.diarization_max_chunk_s:
+                chunks.append({"start_s": t,
+                               "end_s": t + cfg.diarization_max_chunk_s,
+                               "cluster": s["cluster"]})
+                t += cfg.diarization_max_chunk_s
+            if s["end_s"] - t >= 0.2:
+                chunks.append({"start_s": t, "end_s": s["end_s"],
+                               "cluster": s["cluster"]})
+        for c in chunks:
+            c["overlap"] = any(
+                o is not c and o["cluster"] != c["cluster"]
+                and o["start_s"] < c["end_s"] and c["start_s"] < o["end_s"]
+                for o in chunks)
+            c["samples"] = np.asarray(
+                samples[int(c["start_s"] * sr):int(c["end_s"] * sr)],
+                dtype=np.float32)
+        return chunks, diar
+
+    def process_long(self, samples, sr=SR, use_diarization=None):
+        """Long audio -> per-segment orchestration + timeline.
+
+        Segmentation: speaker diarization when available (turn-taking
+        without pauses still splits; unregistered clusters get stable
+        访客N labels within the recording), else Silero/energy VAD.
+        use_diarization=False forces the VAD path. The utterance path
+        is untouched. New fields (segmentation_backend, diarization,
+        timeline, per-segment cluster/guest_label/overlap) are additive.
+        """
         t0 = time.perf_counter()
-        seg = segment_audio(samples, sr, self.cfg)
-        results = [self.process_segment(s["samples"], sr, start_s=s["start_s"])
-                   for s in seg["segments"]]
-        speakers = {}
+        if use_diarization is None:
+            use_diarization = self.cfg.diarization_enabled
+        chunks, diar = (self._diarization_chunks(samples, sr)
+                        if use_diarization else (None, None))
+        if chunks:
+            backend, vad_backend = "diarization", None
+        else:
+            seg = segment_audio(samples, sr, self.cfg)
+            chunks, backend = seg["segments"], "vad"
+            vad_backend = seg["backend"]
+        results = []
+        guest_labels = {}  # cluster -> 访客N, first-appearance order
+        for s in chunks:
+            r = self.process_segment(s["samples"], sr, start_s=s["start_s"])
+            r["cluster"] = s.get("cluster")
+            r["overlap"] = bool(s.get("overlap"))
+            r["guest_label"] = None
+            if (r["cluster"] is not None
+                    and any(not sp["speaker"] for sp in r["speakers"])):
+                if r["cluster"] not in guest_labels:
+                    guest_labels[r["cluster"]] = f"访客{len(guest_labels) + 1}"
+                r["guest_label"] = guest_labels[r["cluster"]]
+            results.append(r)
+        speakers, timeline = {}, []
         for r in results:
             for sp in r["speakers"]:
+                label = sp["speaker"] or r["guest_label"] or "访客"
+                entry = {"start_s": r["start_s"], "end_s": r["end_s"],
+                         "speaker": sp["speaker"], "label": label,
+                         "cluster": r["cluster"], "overlap": r["overlap"],
+                         "text": sp["text"],
+                         "memory_eligible": bool(r["memory_eligible"]
+                                                 and sp["verified"]
+                                                 and sp["speaker"])}
+                # Overlapping chunks are processed independently and can
+                # both surface the same verified track; keep one copy.
+                if any(e["speaker"] and e["speaker"] == entry["speaker"]
+                       and e["text"] == entry["text"]
+                       and e["start_s"] < entry["end_s"]
+                       and entry["start_s"] < e["end_s"] for e in timeline):
+                    continue
+                timeline.append(entry)
                 if sp["speaker"]:
                     speakers.setdefault(sp["speaker"], []).append(
-                        {"start_s": r["start_s"], "end_s": r["end_s"], "text": sp["text"]})
+                        {"start_s": r["start_s"], "end_s": r["end_s"],
+                         "text": sp["text"]})
+        timeline.sort(key=lambda e: (e["start_s"], e["end_s"]))
         return {
-            "vad_backend": seg["backend"],
+            "vad_backend": vad_backend,
+            "segmentation_backend": backend,
+            "diarization": ({"clusters": diar["clusters"],
+                             "elapsed_s": diar["elapsed_s"],
+                             "guest_labels": {str(k): v for k, v
+                                              in guest_labels.items()}}
+                            if diar else None),
             "duration_s": round(len(samples) / sr, 3),
             "segments": results,
+            "timeline": timeline,
             "speakers": speakers,
             "recognized_speakers": sorted(speakers),
             "elapsed_s": round(time.perf_counter() - t0, 3),

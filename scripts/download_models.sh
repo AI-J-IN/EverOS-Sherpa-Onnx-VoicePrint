@@ -13,4 +13,6 @@ curl -L https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherp
   | tar -xj -C models/
 curl -L -o models/silero_vad.onnx \
   https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+curl -L https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 \
+  | tar -xj -C models/
 echo "models ready in models/"

@@ -7,6 +7,21 @@
 
 ### 新增
 
+- **说话人日志（diarization）接入长音频**：pyannote
+  segmentation-3.0 的 k2-fsa ONNX 转换版（MIT，5.8MB，无需
+  Hugging Face 授权/PyTorch）+ 现有 CAM++ embedding +
+  FastClustering（阈值 0.5）。`process_long` 先按谁何时说分段，
+  逐段仍走原编排（声纹匹配/叠音探针/污染门不变）；未注册簇标
+  `访客1/访客2/…` 并分开暂存待认领；新增 `timeline[]` 带时间轴
+  逐人文本，API 只加字段。模型缺失/关闭时自动回退 VAD。
+  实测：AliMeeting 远场 60s（4 人重叠）簇数 4/4、DER 29.0%
+  （0.25s collar 21.9%）、计算 7.8s；轮流说 4 人拼接簇数正确、
+  回头说话人并回原簇；短时双访客叠音仍只标 1 簇（只标段不拆声）。
+  回归：api_smoke 全 PASS、双人 6/6 CER 0.66% 不变、audio_v2
+  断言 ALL_PASS。
+
+### 新增
+
 - **Opus 32kbps 压缩上传**：演示页录音改 `MediaRecorder`
   `audio/webm;codecs=opus`（或 ogg）32kbps 直传，不支持 Opus 的
   浏览器回退转 WAV；服务端 `decode_audio` 对 libsndfile 解不了的

@@ -122,10 +122,12 @@ scripts/run_service.sh          # HTTP API + 演示页，默认 http://127.0.0.1
 | CAM++ 声纹（3D-Speaker，中英 advanced） | `models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` | 28.3MB | https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx |
 | SenseVoiceSmall int8（ASR） | `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/`（解压后目录，含 `model.int8.onnx` 239MB + `tokens.txt`） | 约 230MB | https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2 |
 | Silero VAD | `models/silero_vad.onnx` | 0.64MB | https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx |
+| pyannote segmentation-3.0（说话人日志，k2-fsa ONNX 转换，MIT） | `models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx` | 5.8MB | https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2（解压） |
 
 注意：VoxLock 必须用上表 sherpa 专用导出文件；Hugging Face 上的原始
 `onnx/v2` 文件缺 sherpa 元数据，加载会失败。Silero VAD 缺失时自动
-降级为能量 VAD，其余模型必需。
+降级为能量 VAD；segmentation 模型缺失时长音频回退 VAD 分段
+（无访客簇标签），其余模型必需。
 
 ```bash
 mkdir -p models/voxlock-v2-sherpa
