@@ -1,39 +1,3 @@
-# sherpa_voice 并行优化基准（P1）
-
-VM 1.5 共享 CPU / 6GB。热缓存（denoiser 已创建），每用例 3 轮取中位墙钟；每配置独立进程测峰值 RSS。
-
-## 墙钟 / RTF
-
-| 用例(时长/路径) | serial_w1_nt1 | parallel_w2_nt1 | parallel_w2_nt1_nospec | parallel_w3_nt1 | serial_w1_nt2 | parallel_w2_nt2 |
-|---|---|---|---|---|---|---|
-| solo_A (5.049s/single) | 0.444s / RTF 0.088 | 0.45s / RTF 0.089 | 0.445s / RTF 0.088 | 0.447s / RTF 0.089 | 0.495s / RTF 0.098 | 0.434s / RTF 0.086 |
-| aishell_mix (5.256s/probe) | 5.773s / RTF 1.098 | 4.14s / RTF 0.788 | 5.814s / RTF 1.106 | 4.285s / RTF 0.815 | 5.017s / RTF 0.955 | 5.539s / RTF 1.054 |
-| room_mix (6.77s/probe) | 7.486s / RTF 1.106 | 5.266s / RTF 0.778 | 7.544s / RTF 1.114 | 5.309s / RTF 0.784 | 6.463s / RTF 0.955 | 7.131s / RTF 1.053 |
-| drive_mix (6.02s/multi) | 6.625s / RTF 1.101 | 4.657s / RTF 0.774 | 4.758s / RTF 0.79 | 4.755s / RTF 0.79 | 5.986s / RTF 0.994 | 6.377s / RTF 1.059 |
-| male_male (6.77s/probe_degraded) | 4.112s / RTF 0.607 | 5.822s / RTF 0.86 | 4.24s / RTF 0.626 | 5.736s / RTF 0.847 | 3.65s / RTF 0.539 | 6.894s / RTF 1.018 |
-| staggered_long (11.27s/probe+single) | 7.069s / RTF 0.627 | 5.198s / RTF 0.461 | 7.149s / RTF 0.634 | 5.285s / RTF 0.469 | 6.364s / RTF 0.565 | 6.683s / RTF 0.593 |
-
-## CPU 利用与内存
-
-| 配置 | 双人混音 CPU 利用(核) | 峰值 RSS | 模型加载 |
-|---|---:|---:|---|
-| serial_w1_nt1 | 1.02–1.02 | 1193.8MB | {'campplus_s': 0.651, 'sensevoice_s': 1.445} |
-| parallel_w2_nt1 | 1.46–1.47 | 1297.0MB | {'campplus_s': 0.497, 'sensevoice_s': 1.521} |
-| parallel_w2_nt1_nospec | 1.01–1.46 | 1217.7MB | {'campplus_s': 0.507, 'sensevoice_s': 1.698} |
-| parallel_w3_nt1 | 1.45–1.47 | 1301.7MB | {'campplus_s': 0.476, 'sensevoice_s': 1.457} |
-| serial_w1_nt2 | 1.47–1.48 | 1196.4MB | {'campplus_s': 0.5, 'sensevoice_s': 1.668} |
-| parallel_w2_nt2 | 1.47–1.48 | 1301.4MB | {'campplus_s': 0.529, 'sensevoice_s': 1.596} |
-
-## 输出一致性（vs 串行基线：认出/转写/路径）
-
-- serial_w1_nt1: 完全一致
-- parallel_w2_nt1: 完全一致
-- parallel_w2_nt1_nospec: 完全一致
-- parallel_w3_nt1: 完全一致
-- serial_w1_nt2: 差异用例 ['drive_mix', 'staggered_long']
-- parallel_w2_nt2: 差异用例 ['drive_mix', 'staggered_long']
-- 串行基线双人 CER 合计 3/152
-
 ## 分析与取舍（2026-12-26 实测）
 
 ### 依赖分析与方案选择
@@ -74,7 +38,7 @@ embedding‖ASR 实测 0.60s→0.57s 无收益，不做。收益在整轨并行�
 ### 配置建议
 - 本 VM（1.5 核）：默认即可。探针拒绝率高的场景（同性/多人降级
   频繁）关 `speculative_probe`。
-- 京东云 4 核：`parallel_workers=3~4, num_threads=1`，multi 候选与
+- 4 核服务器：`parallel_workers=3~4, num_threads=1`，multi 候选与
   probe 双轨可真并行，预计双人 RTF 约 0.55–0.65（未实测，属推算）；
   段间并行届时值得加（多段单人长音频），注意与轨并行共用同一
   CPU 预算、避免嵌套池死锁。denoiser 缓存可放大到注册人数，

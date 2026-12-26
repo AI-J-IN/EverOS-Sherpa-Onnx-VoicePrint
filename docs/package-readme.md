@@ -80,7 +80,7 @@ for seg in result["segments"]:
 字段为主、base64 JSON 备选；推理限流队列满 429、超时 504。
 
 ```bash
-sherpa_voice/run_service.sh            # 启动（Ctrl+C 优雅停机）
+scripts/run_service.sh            # 启动（Ctrl+C 优雅停机）
 curl http://127.0.0.1:8766/health
 curl -X POST http://127.0.0.1:8766/api/utterance -F audio=@mix.wav
 ```
@@ -99,8 +99,8 @@ curl -X POST http://127.0.0.1:8766/api/utterance -F audio=@mix.wav
 
 ```bash
 # 冒烟：虚构 Maya/Jules 数据测写入/召回/串话/门控，key 走 stdin 不进参数
-echo '<key>' | python3 sherpa_voice/tests/everos_smoke.py
-python3 sherpa_voice/tests/everos_smoke.py --dry-run   # mock 自测
+echo '<key>' | python3 tests/everos_smoke.py
+python3 tests/everos_smoke.py --dry-run   # mock 自测
 ```
 
 状态：2026-12-26 真实 Cloud 实测通过（结果 `EVEROS_SMOKE.json`；
@@ -121,8 +121,8 @@ Maya 咖啡偏好（无糖黑咖啡）召回；`memory_eligible=false` 的门控
 
 ```bash
 # 必须用 venv python（sherpa_onnx 在 .venv 里），key 走 stdin
-echo '<key>' | .venv/bin/python sherpa_voice/tests/everos_e2e.py
-.venv/bin/python sherpa_voice/tests/everos_e2e.py --dry-run
+echo '<key>' | .venv/bin/python tests/everos_e2e.py
+.venv/bin/python tests/everos_e2e.py --dry-run
 # dry-run 语音真跑、EverOS mock；结果 EVEROS_E2E(.dryrun).json
 ```
 
@@ -137,9 +137,9 @@ Maya 召回崩溃率+21 度、Jules 召回闪退+23 度且无串话，记录
 ## 回归与校准
 
 ```bash
-.venv/bin/python sherpa_voice/tests/calibration.py   # -> CALIBRATION.md/json
-.venv/bin/python sherpa_voice/tests/regression.py    # -> REGRESSION.md/json
-.venv/bin/python sherpa_voice/tests/perf.py          # -> PERF.md/json（约12分钟）
+.venv/bin/python tests/calibration.py   # -> CALIBRATION.md/json
+.venv/bin/python tests/regression.py    # -> REGRESSION.md/json
+.venv/bin/python tests/perf.py          # -> PERF.md/json（约12分钟）
 ```
 
 回归要点（2026-12-26，多候选探针修订后复跑）：单人 4/4 CER 0；

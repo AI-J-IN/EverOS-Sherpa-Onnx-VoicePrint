@@ -2,9 +2,9 @@
 """End-to-end API smoke test against a running sherpa_voice service.
 
 Assumes a FRESH registry (visitor case needs Maya unregistered), e.g.:
-  SHERPA_VOICE_TOKEN=test-token sherpa_voice/run_service.sh --port 18766 \
+  SHERPA_VOICE_TOKEN=test-token scripts/run_service.sh --port 18766 \
       --registry /tmp/api_registry.json --data-dir /tmp/api_data --log off
-  .venv/bin/python sherpa_voice/tests/api_smoke.py \
+  .venv/bin/python tests/api_smoke.py \
       --base http://127.0.0.1:18766 --token test-token
 
 Registers A/B, then: health, quality gate reject, solo, dual mix,
@@ -22,7 +22,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parents[2]
+BASE = Path(__file__).resolve().parents[1]
 FAILURES = []
 
 

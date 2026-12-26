@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-BASE = Path(__file__).resolve().parents[2]
+BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 from sherpa_voice import Engine, Orchestrator, Registry, check_enrollment  # noqa: E402
 from sherpa_voice.audio_utils import cer, load_audio  # noqa: E402
@@ -94,7 +94,7 @@ def main():
     gate_case("too_quiet_-40dB", (a_enroll * 0.01).astype(np.float32), sr)
 
     # ---- registration + persistence --------------------------------------
-    reg_path = Path(__file__).resolve().parent.parent / "registry.json"
+    reg_path = Path(__file__).resolve().parents[1] / "sherpa_voice/registry.json"
     registry = Registry()
     for name, (enroll_path, sex, _, _) in SPEAKERS.items():
         r = registry.register(engine, name, BASE / enroll_path, sex=sex)
@@ -108,7 +108,7 @@ def main():
         "speakers_reloaded": sorted(reloaded.speakers),
         "embedding_dim": int(len(reloaded.speakers["A"]["embedding"]))}
     orch = Orchestrator(engine, reloaded,
-                        log_path=Path(__file__).resolve().parent.parent / "orchestration_log.jsonl")
+                        log_path=Path(__file__).resolve().parents[1] / "sherpa_voice/orchestration_log.jsonl")
 
     # ---- solo + mixes ------------------------------------------------------
     for name, (_, _, solo_path, text) in SPEAKERS.items():
@@ -182,7 +182,7 @@ def main():
     out["peak_rss_mb"] = round(
         resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
-    here = Path(__file__).resolve().parent.parent
+    here = Path(__file__).resolve().parents[1] / "docs"
     (here / "regression.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -6,7 +6,7 @@ warmed once (denoiser creation excluded) then run ROUNDS times; median wall
 time reported. Output consistency (recognized speakers + transcripts + CER)
 is checked against the serial baseline. Writes PERF.md + perf.json.
 
-Usage: .venv/bin/python sherpa_voice/tests/perf.py
+Usage: .venv/bin/python tests/perf.py
 """
 import json
 import statistics
@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parents[2]
+BASE = Path(__file__).resolve().parents[1]
 ROUNDS = 3
 CONFIGS = [
     # name, parallel_workers, num_threads(per model), speculative_probe
@@ -138,7 +138,7 @@ def main():
                 diffs.append(case)
         consistency[cfg_name] = diffs
 
-    here = Path(__file__).resolve().parent.parent
+    here = Path(__file__).resolve().parents[1] / "docs"
     (here / "perf.json").write_text(json.dumps(
         {"rounds": ROUNDS, "results": all_results,
          "consistency_diffs_vs_serial": consistency},
@@ -177,7 +177,7 @@ def main():
                  f"{sum(c['edit_distance'] for c in mix)}/"
                  f"{sum(c['reference_chars'] for c in mix)}")
     lines.append("")
-    analysis = Path(__file__).resolve().parent / "perf_analysis.md"
+    analysis = Path(__file__).resolve().parents[1] / "docs/perf_analysis.md"
     if analysis.exists():
         lines.append(analysis.read_text(encoding="utf-8"))
     (here / "PERF.md").write_text("\n".join(lines), encoding="utf-8")

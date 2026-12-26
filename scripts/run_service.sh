@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the sherpa_voice HTTP service. Extra args pass through, e.g.
-#   sherpa_voice/run_service.sh --port 9000
-# Env config: see sherpa_voice/.env.example (token, host, registry, ...).
+#   scripts/run_service.sh --port 9000
+# Env config: see .env.example (token, host, registry, ...).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -x .venv/bin/python ]; then

@@ -10,7 +10,7 @@
      数字归一成阿拉伯数字）。
 
 key 来源：环境变量 EVEROS_API_KEY，或 stdin 第一行：
-    echo '<key>' | .venv/bin/python sherpa_voice/tests/everos_e2e.py
+    echo '<key>' | .venv/bin/python tests/everos_e2e.py
 注意必须用 venv python（sherpa_onnx 在 .venv 里），系统 python3 跑不了
 语音部分。key 不进命令行参数、不写进结果 JSON。
 
@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parents[2]
+BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 from sherpa_voice import Engine, Orchestrator, Registry  # noqa: E402
 from sherpa_voice.audio_utils import load_audio  # noqa: E402
@@ -147,7 +147,7 @@ def main():
         t0 = time.time()
         engine = Engine()
         registry = Registry(
-            Path(__file__).resolve().parents[1] / "registry.json")
+            Path(__file__).resolve().parents[1] / "sherpa_voice/registry.json")
         orch = Orchestrator(engine, registry)
         record("model_load", time.time() - t0,
                f"load_times={engine.load_times}")

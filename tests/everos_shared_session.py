@@ -9,7 +9,7 @@ episode 语义下：
 - 归属表述是否正确（21度归 Maya、23度归 Jules，文本里名字对不对）
 
 key 来源：环境变量 EVEROS_API_KEY，或 stdin 第一行：
-    echo '<key>' | python3 sherpa_voice/tests/everos_shared_session.py
+    echo '<key>' | python3 tests/everos_shared_session.py
 key 不进命令行参数、不写进结果 JSON。
 
 --dry-run 用内存 mock（模拟共享语义：search 回整个 session 内容）
@@ -28,7 +28,7 @@ from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location(
     "everos_adapter",
-    Path(__file__).resolve().parents[1] / "everos_adapter.py")
+    Path(__file__).resolve().parents[1] / "sherpa_voice/everos_adapter.py")
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 EverOSAdapter, EverOSError, episode_texts = (

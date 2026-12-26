@@ -19,7 +19,7 @@
   不写个人记忆，救不回模型上限。
 - 声纹分数只做记忆路由，**不是身份认证**。
 - 阈值为小样本定标（陌生人样本有限），换场景/扩注册人数后须复核，
-  见 `sherpa_voice/CALIBRATION.md`。
+  见 `docs/CALIBRATION.md`。
 - EverOS 共享 session 等于共享记忆；个人内容请走 per-user session。
 
 ## 快速开始
@@ -27,14 +27,14 @@
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-# 按下节下载模型到 models/
-sherpa_voice/run_service.sh          # HTTP API，默认 127.0.0.1:8766
+scripts/download_models.sh   # 下载模型到 models/（约340MB）
+scripts/run_service.sh          # HTTP API，默认 127.0.0.1:8766
 ```
 
 无鉴权时切勿暴露公网；设置 `SHERPA_VOICE_TOKEN` 后启用 Bearer 鉴权，
-见 `sherpa_voice/.env.example` 与 `sherpa_voice/API.md`。
-编排原理、阈值依据、性能与回归见 `sherpa_voice/README.md`、
-`CALIBRATION.md`、`PERF.md`、`REGRESSION.md`。
+见 `.env.example` 与 `docs/API.md`。
+编排原理、阈值依据、性能与回归见 `docs/package-readme.md`、
+`docs/CALIBRATION.md`、`docs/PERF.md`、`docs/REGRESSION.md`。
 
 ## 模型下载
 
@@ -70,4 +70,18 @@ curl -L -o models/silero_vad.onnx \
 
 `everos_adapter.py` 零依赖，key 只读环境变量 `EVEROS_API_KEY`
 （`EVEROS_BASE_URL` 可覆盖以便自托管复用）。端到端验证脚本在
-`sherpa_voice/tests/everos_e2e.py`（`--dry-run` 不发请求）。
+`tests/everos_e2e.py`（`--dry-run` 不发请求）。
+
+## 目录结构
+
+```
+sherpa_voice/   核心代码（编排/引擎/质量门/VAD/注册表/API/EverOS适配）
+docs/           API、阈值校准、性能、回归报告
+tests/          回归与 EverOS 验证脚本（--dry-run 无需 key）
+scripts/        run_service.sh、download_models.sh
+models/         模型（不入库，脚本下载）
+```
+
+## License
+
+MIT，见 `LICENSE`。

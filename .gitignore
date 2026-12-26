@@ -27,3 +27,4 @@ EVEROS_*.json
 calibration.json
 perf.json
 regression.json
+*.dryrun.json

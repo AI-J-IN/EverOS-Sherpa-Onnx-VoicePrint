@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-BASE = Path(__file__).resolve().parents[2]
+BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 from sherpa_voice import Engine  # noqa: E402
 from sherpa_voice.audio_utils import cosine, load_audio  # noqa: E402
@@ -154,7 +154,7 @@ def main():
         "gate_sweep": gate_sweep,
         "top_is_genuine_rate": round(float(np.mean([t["top_is_genuine"] for t in trials])), 4),
     }
-    here = Path(__file__).resolve().parent.parent
+    here = Path(__file__).resolve().parents[1] / "docs"
     (here / "calibration.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
 

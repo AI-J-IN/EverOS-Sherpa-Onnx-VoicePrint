@@ -8,7 +8,7 @@ per-user session 写入（同 session 多人是 EverOS 共享 episode 设计，
 - 门控：memory_eligible=false 的一条不应被检索到
 
 key 来源：环境变量 EVEROS_API_KEY，或 stdin 第一行：
-    echo '<key>' | python3 sherpa_voice/tests/everos_smoke.py
+    echo '<key>' | python3 tests/everos_smoke.py
 key 不进命令行参数、不写进结果 JSON。
 
 --dry-run 用内存 mock 传输自测脚本逻辑，不发真实请求。
@@ -27,7 +27,7 @@ from pathlib import Path
 # 按文件路径加载 adapter，避免触发 sherpa_voice/__init__ 的 sherpa_onnx 依赖
 _spec = importlib.util.spec_from_file_location(
     "everos_adapter",
-    Path(__file__).resolve().parents[1] / "everos_adapter.py")
+    Path(__file__).resolve().parents[1] / "sherpa_voice/everos_adapter.py")
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 EverOSAdapter, EverOSError, episode_texts = (

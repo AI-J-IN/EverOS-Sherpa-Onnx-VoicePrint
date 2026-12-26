@@ -1,0 +1,17 @@
+name: test
+on: [push, pull_request]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile check
+        run: python -m compileall -q sherpa_voice tests scripts
+      - name: EverOS adapter dry-run (mock, no key)
+        run: python tests/everos_smoke.py --dry-run
+      - name: EverOS shared-session dry-run (mock, no key)
+        run: python tests/everos_shared_session.py --dry-run
+      # Full voice regression needs models/ + test audio (not in git); run locally.

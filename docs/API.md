@@ -9,9 +9,9 @@ VoxLock v2 隔离 + CAM++ 声纹 + SenseVoice ASR + Silero VAD 的本地 HTTP �
 
 ```bash
 cd .
-sherpa_voice/run_service.sh                 # 默认 127.0.0.1:8766
-sherpa_voice/run_service.sh --port 9000     # 改端口
-SHERPA_VOICE_TOKEN=xxxx sherpa_voice/run_service.sh   # 开鉴权
+scripts/run_service.sh                 # 默认 127.0.0.1:8766
+scripts/run_service.sh --port 9000     # 改端口
+SHERPA_VOICE_TOKEN=xxxx scripts/run_service.sh   # 开鉴权
 ```
 
 等价命令：`.venv/bin/python -m sherpa_voice.service`（在 `./`
