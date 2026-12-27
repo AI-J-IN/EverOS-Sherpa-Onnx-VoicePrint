@@ -130,6 +130,13 @@ class ServiceConfig:
     guest_match_threshold: float = 0.55  # unknown->existing guest merge line
     guest_min_duration_s: float = 2.0    # shorter: embedding too unreliable
     web_dir: Path = None              # demo page dir; None = auto-detect
+    # Data governance (2026-12-27): EverOS memory has no TTL, so
+    # retention is enforced here -- episodes older than retention_days
+    # are deleted via delete_by_ids (profile is only reported, never
+    # auto-deleted). 0 = off (default). Env RETENTION_DAYS or
+    # SHERPA_VOICE_RETENTION_DAYS.
+    retention_days: float = 0
+    retention_check_interval_s: float = 86400.0  # daily when enabled
 
     @classmethod
     def from_env(cls):
@@ -176,6 +183,13 @@ class ServiceConfig:
             cfg.guests_path = Path(env["SHERPA_VOICE_GUESTS"])
         if env.get("SHERPA_VOICE_WEB_DIR"):
             cfg.web_dir = Path(env["SHERPA_VOICE_WEB_DIR"])
+        retention = env.get("SHERPA_VOICE_RETENTION_DAYS") \
+            or env.get("RETENTION_DAYS")
+        if retention:
+            cfg.retention_days = float(retention)
+        if env.get("SHERPA_VOICE_RETENTION_CHECK_INTERVAL_S"):
+            cfg.retention_check_interval_s = float(
+                env["SHERPA_VOICE_RETENTION_CHECK_INTERVAL_S"])
         return cfg
 
 
@@ -388,8 +402,17 @@ class VoiceService:
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, self.cfg.max_concurrent),
             thread_name_prefix="sherpa-infer")
+        self._retention_last = None   # last retention run report
+        self._retention_stop = threading.Event()
+        self._retention_thread = None
+        if self.cfg.retention_days and self.cfg.retention_days > 0:
+            self._retention_thread = threading.Thread(
+                target=self._retention_loop, name="sherpa-retention",
+                daemon=True)
+            self._retention_thread.start()
 
     def close(self):
+        self._retention_stop.set()
         self.write_queue.close()
         self._executor.shutdown(wait=True)
         self.orch.close()
@@ -496,7 +519,31 @@ class VoiceService:
             def transport(method, url, headers, payload, timeout):
                 self._everos_calls.append(
                     {"url": url, "payload": payload})
-                if url.endswith(("/search", "/get")):
+                if url.endswith("/delete"):
+                    return 200, {"data": {"count": 3, "mock": True}}
+                if url.endswith("/delete_by_ids"):
+                    return 200, {"data": {
+                        "deleted": len(payload.get("memory_ids") or []),
+                        "mock": True}}
+                if url.endswith("/get"):
+                    uid = payload.get("user_id", "?")
+                    if payload.get("memory_type") == "profile":
+                        return 200, {"data": {"profiles": [
+                            {"profile": f"{uid} 画像：偏好二十一度（mock）",
+                             "timestamp": 1766707200000}],
+                            "total_count": 1}}
+                    # one recent + one ancient episode (retention tests)
+                    return 200, {"data": {"episodes": [
+                        {"id": f"{uid}-ep-recent",
+                         "episode": f"{uid} 的记忆：空调偏好二十一度，"
+                                    f"负责安卓崩溃率跟进（mock）",
+                         "timestamp": int(time.time() * 1000),
+                         "score": 0.91},
+                        {"id": f"{uid}-ep-old",
+                         "episode": f"{uid} 的旧记忆：平时喝无糖黑咖啡（mock）",
+                         "timestamp": 1577836800000, "score": 0.83},
+                    ], "total_count": 2}}
+                if url.endswith("/search"):
                     uid = payload.get("user_id", "?")
                     q = payload.get("query", "")
                     if "护照" in q:
@@ -849,6 +896,7 @@ class VoiceService:
             "reply_llm_configured": bool(
                 (self.cfg.reply_base_url and self.cfg.reply_model)
                 or self.cfg.reply_mock),
+            "retention_days": self.cfg.retention_days,
             "uptime_s": round(time.time() - self.started_at, 1),
         }
 
@@ -1258,6 +1306,287 @@ class VoiceService:
             yield "delta", {"text": answer}
         yield "done", self._ask_result(ctx, answer, source, extra)
 
+    # -- Data governance: delete person / export / retention -------------
+    # EverOS self-hosted 1.8.0 measured 2026-12-27: delete by user_id
+    # wipes episodes+facts+profile (no resurrection after restart);
+    # input_log originals linger up to its 30-day retention. Voiceprint
+    # is memory routing, NOT authorization: these endpoints rely on the
+    # Bearer token plus an explicit confirmation parameter.
+    @staticmethod
+    def _episode_ts_ms(item):
+        """episode timestamp -> epoch ms (int ms/s or ISO string)."""
+        if not isinstance(item, dict):
+            return None
+        for key in ("timestamp", "created_at", "time", "ts"):
+            v = item.get(key)
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                return int(v) if v > 1e11 else int(v * 1000)
+            if isinstance(v, str):
+                try:
+                    from datetime import datetime
+                    dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+                    return int(dt.timestamp() * 1000)
+                except ValueError:
+                    continue
+        return None
+
+    def _remove_speaker_local(self, speaker_id):
+        """注册表+参考音删除（调用方持有 state lock）。返回计数 dict。"""
+        info = self.registry.speakers.get(speaker_id)
+        if info is None:
+            return {"registered": False, "reference_files_removed": 0}
+        ref_paths = [r.get("path") for r in info.get("references") or []]
+        if info.get("reference_path") not in ref_paths:
+            ref_paths.append(info.get("reference_path"))
+        self.registry.remove(speaker_id)
+        self.engine.evict_denoiser(speaker_id)
+        self._speaker_count = len(self.registry.speakers)
+        owned_dir = (self.cfg.data_dir / "references").resolve()
+        removed = 0
+        for rp in ref_paths:
+            if not rp:
+                continue
+            ref = Path(rp)
+            try:
+                if ref.resolve().parent == owned_dir and ref.exists():
+                    ref.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        return {"registered": True, "reference_files_removed": removed}
+
+    def delete_person(self, speaker_id, fields=None):
+        """删人全链路：队列 → EverOS 记忆 → 注册表/参考音 → 访客暂存。
+
+        必须二次确认：confirm_speaker_id 与 speaker_id 一致，或
+        confirm=true。顺序不可换：先停 worker 并删队列行，否则
+        pending 行会把记忆写回 EverOS、本地缓存 Ask 还能答。
+        EverOS 删除失败时保留注册表（可重试），队列行已删会在
+        错误 details 里报告。未注册的 user_id 也可删（清孤儿记忆）。
+        """
+        fields = fields or {}
+        if not SPEAKER_ID_RE.match(speaker_id or ""):
+            raise ApiError(400, "bad_speaker_id",
+                           "speaker_id 需为 1–64 位字母/数字/._-")
+        confirmed = str(fields.get("confirm_speaker_id") or "") \
+            == speaker_id or fields.get("confirm") in (
+                True, "true", "1", 1)
+        if not confirmed:
+            raise ApiError(
+                400, "confirmation_required",
+                "删人不可逆：请传 confirm_speaker_id=<speaker_id> "
+                "或 confirm=true 二次确认")
+
+        def do_delete():
+            counts = {}
+            idle = self.write_queue.pause_and_wait(timeout=30.0)
+            counts["queue_worker_idle"] = idle
+            try:
+                counts["queue_rows_deleted"] = \
+                    self.write_queue.delete_speaker(speaker_id)
+                adapter = self._get_everos_adapter()
+                counts["everos_configured"] = adapter is not None
+                counts["everos_deleted"] = 0
+                if adapter is not None:
+                    try:
+                        result = adapter.delete_user(speaker_id)
+                    except EverOSError as e:
+                        raise ApiError(
+                            502, "everos_delete_failed",
+                            f"EverOS 删除失败，注册表保留可重试：{e}",
+                            details={"counts_so_far": counts})
+                    data = result.get("data") or {}
+                    if isinstance(data, dict):
+                        n = data.get("count", data.get("deleted"))
+                        counts["everos_deleted"] = int(n) \
+                            if isinstance(n, (int, float)) else 0
+                counts.update(self._remove_speaker_local(speaker_id))
+                # guests explicitly bound to this speaker (claim removes
+                # the record, so normally none; future bindings covered)
+                guest_removed = 0
+                for gid, rec in list(self.guests.guests.items()):
+                    bound = rec.get("claimed_speaker_id") \
+                        or rec.get("speaker_id") \
+                        or rec.get("bound_speaker_id")
+                    if bound == speaker_id:
+                        self.guests.remove(gid)
+                        guest_removed += 1
+                        ref = Path(rec.get("reference_path") or "")
+                        try:
+                            if ref.parent.resolve() == (
+                                    self.cfg.data_dir / "guests").resolve() \
+                                    and ref.exists():
+                                ref.unlink()
+                        except OSError:
+                            pass
+                counts["guests_removed"] = guest_removed
+                self._guest_count = len(self.guests.guests)
+            finally:
+                self.write_queue.resume()
+            return {"deleted": True, "speaker_id": speaker_id,
+                    "counts": counts,
+                    "residual_note": "EverOS input_log 原文默认保留 "
+                                     "30 天自动清；索引二进制物理残留"
+                                     "不保证擦除"}
+        return self._run_gated(do_delete)
+
+    def export_speaker(self, speaker_id, fmt="json"):
+        """导出某人全部记忆：EverOS episode+profile + 本地队列原文。
+
+        fmt=json 返回 dict；fmt=md 返回 Markdown 字符串。atomic
+        facts 无法单独 get（服务端 422），不在导出内，note 里说明。
+        """
+        if not SPEAKER_ID_RE.match(speaker_id or ""):
+            raise ApiError(400, "bad_speaker_id",
+                           "speaker_id 需为 1–64 位字母/数字/._-")
+        if fmt not in ("json", "md"):
+            raise ApiError(400, "bad_format", "format 只能是 json 或 md")
+
+        def do_export():
+            info = self.registry.speakers.get(speaker_id)
+            adapter = self._get_everos_adapter()
+            episodes, profiles, error = [], [], None
+            if adapter is not None:
+                try:
+                    episodes = adapter.get_all(
+                        speaker_id, "episode")["items"]
+                    profiles = adapter.get_all(
+                        speaker_id, "profile")["items"]
+                except EverOSError as e:
+                    error = str(e)
+            queue_rows = self.write_queue.rows_for_speaker(speaker_id)
+            bundle = {
+                "speaker_id": speaker_id,
+                "speaker": self._speaker_public(speaker_id, info)
+                if info else None,
+                "exported_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "everos_configured": adapter is not None,
+                "episodes": episodes,
+                "profiles": profiles,
+                "local_queue_rows": queue_rows,
+                "counts": {"episodes": len(episodes),
+                           "profiles": len(profiles),
+                           "local_queue_rows": len(queue_rows)},
+                "note": "atomic facts 无法单独导出（EverOS get 不支持"
+                        "该类型）；episode 内含合并内容",
+            }
+            if error:
+                bundle["everos_error"] = error
+            if fmt == "json":
+                return bundle
+            lines = [f"# 记忆导出：{speaker_id}", "",
+                     f"- 导出时间：{bundle['exported_at']}",
+                     f"- episode {len(episodes)} 条 / profile "
+                     f"{len(profiles)} 条 / 本地队列原文 "
+                     f"{len(queue_rows)} 条", ""]
+            if error:
+                lines += [f"> EverOS 读取失败：{error}", ""]
+            lines.append("## 画像 profile")
+            lines += [f"- {json.dumps(p, ensure_ascii=False)}"
+                      for p in profiles] or ["（无）"]
+            lines += ["", "## 记忆 episode"]
+            for ep in episodes:
+                text = ep.get("episode") or ep.get("summary") \
+                    or ep.get("content") or json.dumps(
+                        ep, ensure_ascii=False) if isinstance(ep, dict) \
+                    else str(ep)
+                lines.append(f"- {text}")
+            if not episodes:
+                lines.append("（无）")
+            lines += ["", "## 本地队列原文"]
+            lines += [f"- [{r['status']}] {r['text']}"
+                      for r in queue_rows] or ["（无）"]
+            return "\n".join(lines) + "\n"
+        return self._run_gated(do_export)
+
+    def retention_status(self):
+        return {"retention_days": self.cfg.retention_days,
+                "enabled": bool(self.cfg.retention_days
+                                and self.cfg.retention_days > 0),
+                "check_interval_s": self.cfg.retention_check_interval_s,
+                "last_run": self._retention_last}
+
+    def run_retention(self, fields=None):
+        """清理超期 episode（手动触发或定时任务共用）。
+
+        days 缺省用配置 RETENTION_DAYS；dry_run=true 只计数不删；
+        真删必须 confirm=true。画像不自动删，只在报告里计数。
+        只扫已注册说话人（孤儿 user_id 用删人接口清）。
+        """
+        fields = fields or {}
+        raw_days = fields.get("days", self.cfg.retention_days)
+        try:
+            days = float(raw_days)
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_retention_days", "days 需为数字")
+        if days <= 0:
+            raise ApiError(400, "retention_not_configured",
+                           "保留期限未配置：传 days 或设 RETENTION_DAYS")
+        dry_run = fields.get("dry_run") in (True, "true", "1", 1)
+        if not dry_run and fields.get("confirm") not in (
+                True, "true", "1", 1):
+            raise ApiError(400, "confirmation_required",
+                           "保留期限清理不可逆：请传 confirm=true，"
+                           "或 dry_run=true 先看计数")
+
+        def do_run():
+            adapter = self._get_everos_adapter()
+            cutoff_ms = int((time.time() - days * 86400) * 1000)
+            report = {"retention_days": days, "dry_run": dry_run,
+                      "cutoff_ms": cutoff_ms,
+                      "everos_configured": adapter is not None,
+                      "speakers": {}, "expired_episodes": 0,
+                      "deleted_episodes": 0, "profiles_kept": 0,
+                      "errors": []}
+            if adapter is None:
+                report["errors"].append("EverOS 未配置，未清理")
+                self._retention_last = report
+                return report
+            for sid in sorted(self.registry.speakers):
+                try:
+                    episodes = adapter.get_all(sid, "episode")["items"]
+                    profiles = adapter.get_all(sid, "profile")["items"]
+                except EverOSError as e:
+                    report["errors"].append(f"{sid}: {e}")
+                    continue
+                expired = [ep for ep in episodes
+                           if (self._episode_ts_ms(ep) or 0) < cutoff_ms
+                           and self._episode_ts_ms(ep) is not None]
+                ids = [ep.get("id") or ep.get("memory_id")
+                       for ep in expired if isinstance(ep, dict)]
+                ids = [i for i in ids if i]
+                deleted = 0
+                if ids and not dry_run:
+                    try:
+                        deleted = adapter.delete_by_ids(
+                            ids, user_id=sid)["deleted"]
+                    except EverOSError as e:
+                        report["errors"].append(f"{sid} delete: {e}")
+                report["speakers"][sid] = {
+                    "episodes": len(episodes),
+                    "expired": len(expired),
+                    "expired_with_id": len(ids),
+                    "deleted": deleted,
+                    "profiles_kept": len(profiles)}
+                report["expired_episodes"] += len(expired)
+                report["deleted_episodes"] += deleted
+                report["profiles_kept"] += len(profiles)
+            self._retention_last = report
+            return report
+        return self._run_gated(do_run)
+
+    def _retention_loop(self):
+        while not self._retention_stop.wait(
+                self.cfg.retention_check_interval_s):
+            try:
+                self.run_retention({"confirm": True})
+            except Exception as e:  # never kill the loop silently
+                print(f"[retention] run failed: {e!r}",
+                      file=sys.stderr, flush=True)
+
     # -- Handoff: per-speaker memory summary as Markdown --------------------
     def handoff(self, fields):
         """POST /api/handoff: {speaker_ids: [...], query?: str}.
@@ -1359,6 +1688,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Request-Id", request_id)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        return len(body)
+
+    def _send_download(self, status, body, content_type, filename,
+                       request_id):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{filename}"')
         self.send_header("X-Request-Id", request_id)
         self.end_headers()
         if self.command != "HEAD":
@@ -1519,6 +1861,43 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "not_found", f"未知路径 {path}")
             return 200, svc.claim_guest(
                 guest_id, self._read_json_fields(small))
+        if path == "/api/governance/retention" and method == "GET":
+            return 200, svc.retention_status()
+        if path == "/api/governance/retention/run" and method == "POST":
+            return 200, svc.run_retention(self._read_json_fields(small))
+        if path == "/api/governance/delete_person" and method == "POST":
+            fields = self._read_json_fields(small)
+            speaker_id = str(fields.get("speaker_id") or "").strip()
+            return 200, svc.delete_person(speaker_id, fields)
+        if path.startswith("/api/speakers/") and method == "GET" \
+                and path.endswith("/export"):
+            from urllib.parse import parse_qs
+            speaker_id = unquote(
+                path[len("/api/speakers/"):-len("/export")])
+            if "/" in speaker_id or not speaker_id:
+                raise ApiError(404, "not_found", f"未知路径 {path}")
+            fmt = (parse_qs(urlparse(self.path).query).get("format")
+                   or ["json"])[0]
+            result = svc.export_speaker(speaker_id, fmt)
+            if fmt == "md":
+                return 200, ("__download__", result.encode("utf-8"),
+                             "text/markdown; charset=utf-8",
+                             f"{speaker_id}-memory-export.md")
+            body = json.dumps(result, ensure_ascii=False,
+                              indent=2).encode("utf-8")
+            return 200, ("__download__", body,
+                         "application/json; charset=utf-8",
+                         f"{speaker_id}-memory-export.json")
+        if path.startswith("/api/speakers/") and method == "DELETE" \
+                and path.endswith("/memory"):
+            from urllib.parse import parse_qs
+            speaker_id = unquote(
+                path[len("/api/speakers/"):-len("/memory")])
+            if "/" in speaker_id or not speaker_id:
+                raise ApiError(404, "not_found", f"未知路径 {path}")
+            qs = parse_qs(urlparse(self.path).query)
+            fields = {k: v[0] for k, v in qs.items()}
+            return 200, svc.delete_person(speaker_id, fields)
         if path.startswith("/api/speakers/") and method == "DELETE":
             speaker_id = unquote(path[len("/api/speakers/"):])
             if "/" in speaker_id or not speaker_id:
@@ -1557,6 +1936,10 @@ class Handler(BaseHTTPRequestHandler):
                 size = self._send_html(status, obj[1], request_id)
             elif isinstance(obj, tuple) and obj and obj[0] == "__sse__":
                 size = self._send_sse(obj[1], request_id)
+            elif isinstance(obj, tuple) and obj \
+                    and obj[0] == "__download__":
+                size = self._send_download(status, obj[1], obj[2], obj[3],
+                                           request_id)
             else:
                 size = self._send_json(status, obj, request_id)
         except ApiError as e:

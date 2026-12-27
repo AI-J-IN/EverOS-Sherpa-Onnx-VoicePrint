@@ -106,6 +106,11 @@ class WriteQueue:
         self._stop = threading.Event()
         self._adapter_provider = None
         self._wake = threading.Event()
+        # governance: pause gate so delete-person cannot race a batch
+        # that would write the speaker back into EverOS after deletion
+        self._paused = threading.Event()
+        self._active_batches = 0
+        self._active_cond = threading.Condition()
 
     # -- enqueue ---------------------------------------------------------
     def enqueue(self, speaker_id, text, session_id, speaker_name=None,
@@ -204,6 +209,50 @@ class WriteQueue:
                  "queue_status": r["status"]}
                 for rel, r in scored[:limit]]
 
+    # -- data governance ---------------------------------------------------
+    def rows_for_speaker(self, speaker_id):
+        """该说话人全部队列行（导出用，含 done 原文缓存）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM write_queue WHERE speaker_id=? ORDER BY id",
+                (speaker_id,)).fetchall()
+        return [{**self._public(r), "speaker_name": r["speaker_name"],
+                 "ts_ms": r["ts_ms"]} for r in rows]
+
+    def delete_speaker(self, speaker_id):
+        """删该说话人全部队列行，返回删除行数。
+
+        删人全链路的第一步：pending 行不删，worker 会把已删记忆
+        写回 EverOS；done 行不删，本地缓存 Ask 还能答出来。
+        调用方应先 pause_and_wait() 停住在途批次。
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM write_queue WHERE speaker_id=?",
+                (speaker_id,))
+            self._conn.commit()
+            return cur.rowcount
+
+    def pause_and_wait(self, timeout=30.0):
+        """暂停 worker 消化并等在途批次结束。返回是否等到空闲。
+
+        暂停期间 drain_once 直接返回 False；已在跑的批次跑完才
+        算空闲。超时仍返回（调用方决定是否继续），不死等。
+        """
+        self._paused.set()
+        deadline = time.time() + timeout
+        with self._active_cond:
+            while self._active_batches > 0:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._active_cond.wait(remaining)
+        return True
+
+    def resume(self):
+        self._paused.clear()
+        self._wake.set()
+
     # -- worker --------------------------------------------------------------
     def start_worker(self, adapter_provider):
         """adapter_provider: callable() -> EverOSAdapter | None。
@@ -242,10 +291,22 @@ class WriteQueue:
 
         测试可直接调用（不起线程）。adapter 为 None 时不处理。
         """
+        if self._paused.is_set():
+            return False
         adapter = self._adapter_provider() if self._adapter_provider \
             else None
         if adapter is None:
             return False
+        with self._active_cond:
+            self._active_batches += 1
+        try:
+            return self._drain_batch(adapter)
+        finally:
+            with self._active_cond:
+                self._active_batches -= 1
+                self._active_cond.notify_all()
+
+    def _drain_batch(self, adapter):
         now = time.time()
         with self._lock:
             rows = self._conn.execute(

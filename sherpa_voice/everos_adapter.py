@@ -160,6 +160,75 @@ class EverOSAdapter:
             "memory_type": memory_type, "user_id": user_id,
             "page": page, "page_size": page_size})
 
+    # ---------- 数据治理（2026-12-27 自托管 1.8.0 实测） ----------
+    def delete_user(self, user_id):
+        """删一个人的全部记忆（episode+atomic facts+profile）。
+
+        实测删后 search/get 全空、重启不复活。残留：EverOS
+        input_log 原文默认 30 天 retention 自动清，索引二进制
+        物理残留不保证擦除。返回 _post 结果，data 含 count。
+        """
+        return self._post("/api/v2/memory/delete", {"user_id": user_id})
+
+    def delete_by_ids(self, memory_ids, user_id=None,
+                      memory_type="episode"):
+        """按 episode id 批量删（服务端 ≤50/次，自动分批）。
+
+        只删条目及其 atomic facts，不删画像——删人请用 delete_user。
+        返回 {deleted, batches}。
+        """
+        ids = [str(i) for i in memory_ids if i]
+        deleted, batches = 0, 0
+        for start in range(0, len(ids), 50):
+            payload = {"memory_type": memory_type,
+                       "memory_ids": ids[start:start + 50]}
+            if user_id:
+                payload["user_id"] = user_id
+            result = self._post("/api/v2/memory/delete_by_ids", payload)
+            batches += 1
+            data = result.get("data") or {}
+            if isinstance(data, dict):
+                n = data.get("deleted", data.get("count"))
+                deleted += int(n) if isinstance(n, (int, float)) \
+                    else len(ids[start:start + 50])
+            else:
+                deleted += len(ids[start:start + 50])
+        return {"deleted": deleted, "batches": batches}
+
+    def get_all(self, user_id, memory_type="episode", page_size=50,
+                max_pages=200):
+        """分页拉全某类记忆，返回 {items, total_count, pages}。
+
+        memory_type 只接受 episode/profile（atomic_fact 单独 get
+        服务端 422，实测）。total_count 缺失时以短页判尾。
+        """
+        items, total, page = [], None, 1
+        while page <= max_pages:
+            result = self.get_memories(user_id, memory_type, page=page,
+                                       page_size=page_size)
+            data = result.get("data") or {}
+            batch = []
+            if isinstance(data, dict):
+                for key in ("episodes", "profiles", "items", "memories",
+                            "results", "list"):
+                    if isinstance(data.get(key), list):
+                        batch = data[key]
+                        break
+                if total is None and isinstance(
+                        data.get("total_count"), (int, float)):
+                    total = int(data["total_count"])
+            elif isinstance(data, list):
+                batch = data
+            items.extend(batch)
+            if not batch or len(batch) < page_size:
+                break
+            if total is not None and len(items) >= total:
+                break
+            page += 1
+        return {"items": items,
+                "total_count": total if total is not None else len(items),
+                "pages": page}
+
 
 def episode_texts(search_result):
     """从 search 返回里抽可读文本（episode/summary/atomic_facts/profile）。

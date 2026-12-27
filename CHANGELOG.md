@@ -7,6 +7,19 @@
 
 ### 新增
 
+- **数据治理：删人全链路 + 导出 + 保留期限**：EverOS adapter
+  新增 `delete_user` / `delete_by_ids`（自动分批）/ `get_all`
+  分页导出。服务新增 `POST /api/governance/delete_person`
+  （二次确认；顺序为停 worker 删写入队列行 → EverOS 按 user_id
+  删记忆 → 删注册表/参考音 → 清绑定访客，返回每步计数）、
+  `GET /api/speakers/{id}/export?format=json|md`（episode+
+  profile+本地队列原文附件下载）、保留期限
+  `GET/POST /api/governance/retention[/run]`（dry_run 计数、
+  真删需 confirm，画像只报告不自动删；`RETENTION_DAYS`
+  配置后每日自动清理，默认关）。演示页新增数据治理区
+  （选人导出、删人输入确认、保留期限计数/清理）。依据
+  2026-12-27 自托管 EverOS 1.8.0 实测：按人删后检索/画像
+  全空且重启不复活，input_log 原文 30 天自动清。
 - **Ask 流式输出 + 流式 TTS**：新增 `POST /api/ask/stream`
   SSE 接口（meta→delta→done，判定逻辑与 `/api/ask` 共用，
   原接口不变）；LLM 客户端 `generate_stream` 只外发 content

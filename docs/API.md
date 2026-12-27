@@ -314,6 +314,30 @@ evidence_count, error}]}`。每人一节：要点 + 依据原文（时间/相关
 案例，本项目暂无该数据源，生成文档中已注明，不冒充。前端可
 一键生成、预览并下载 `.md`。
 
+### 数据治理（导出 / 删人 / 保留期限）
+
+声纹只是记忆路由、不是删除授权；以下接口靠 Bearer token +
+显式二次确认。EverOS 自托管 1.8.0 实测（2026-12-27）：按
+user_id 删除后检索/画像全空、重启不复活；input_log 原文默认
+保留 30 天自动清，索引二进制物理残留不保证擦除。
+
+- `GET /api/speakers/{id}/export?format=json|md`：导出某人全部
+  记忆（EverOS episode+profile 分页拉全 + 本地队列原文），
+  以附件下载。atomic facts 无法单独 get，不在导出内。
+- `POST /api/governance/delete_person`：删人全链路。JSON
+  `{"speaker_id": "alice", "confirm_speaker_id": "alice"}`
+  （或 `confirm: true`）。顺序：停写入 worker 并删队列该人
+  全部行（防 pending 写回、本地缓存还能答）→ EverOS 按
+  user_id 删记忆 → 删注册表与参考音 → 清绑定的访客暂存。
+  返回每步计数。未注册的 user_id 也可删（清孤儿记忆）。
+  别名：`DELETE /api/speakers/{id}/memory?confirm_speaker_id=alice`。
+  注意 `DELETE /api/speakers/{id}` 只删声纹注册、不删记忆。
+- `GET /api/governance/retention`：保留期限配置与上次清理报告。
+- `POST /api/governance/retention/run`：清理超期 episode。JSON
+  `{"days": 365, "dry_run": true}` 只计数；真删需
+  `{"days": 365, "confirm": true}`。画像不自动删、只报告。
+  服务端设 `RETENTION_DAYS`（默认关）后每日自动清理。
+
 
 ## 错误码
 

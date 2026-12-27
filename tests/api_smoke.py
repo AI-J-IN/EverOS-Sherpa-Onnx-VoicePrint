@@ -515,6 +515,72 @@ def main():
         st, r, dt = c.call("DELETE", f"/api/guests/{stranger_guest}")
         check("delete missing guest 404", st == 404, f"{st}")
 
+    # Data governance: export / retention / delete-person (mock EverOS)
+    st, r, dt = c.call("GET", "/api/speakers/apiA/export?format=json")
+    counts = r.get("counts") or {}
+    check("export json", st == 200 and r.get("speaker_id") == "apiA"
+          and counts.get("episodes", 0) >= 1
+          and "local_queue_rows" in r,
+          f"{st} counts={counts}")
+    req = urllib.request.Request(
+        c.base + "/api/speakers/apiA/export?format=md", method="GET")
+    if c.token:
+        req.add_header("Authorization", f"Bearer {c.token}")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            md = resp.read().decode("utf-8")
+            md_st, md_disp = resp.status, resp.headers.get(
+                "Content-Disposition", "")
+    except urllib.error.HTTPError as e:
+        md, md_st, md_disp = "", e.code, ""
+    check("export markdown download", md_st == 200
+          and md.startswith("# 记忆导出：apiA")
+          and "attachment" in md_disp, f"{md_st} {md_disp}")
+    st, r, dt = c.call("GET", "/api/governance/retention")
+    check("retention status", st == 200 and "retention_days" in r,
+          f"{st} {r}")
+    payload = json.dumps({"days": 365, "dry_run": True}).encode()
+    st, r, dt = c.call("POST", "/api/governance/retention/run",
+                       payload, "application/json")
+    check("retention dry run counts expired", st == 200
+          and r.get("dry_run") is True
+          and r.get("deleted_episodes") == 0
+          and (not r.get("everos_configured")
+               or r.get("expired_episodes", 0) >= 1),
+          f"{st} expired={r.get('expired_episodes')}")
+    payload = json.dumps({"days": 365}).encode()
+    st, r, dt = c.call("POST", "/api/governance/retention/run",
+                       payload, "application/json")
+    check("retention run needs confirm", st == 400, f"{st}")
+    payload = json.dumps({"days": 365, "confirm": True}).encode()
+    st, r, dt = c.call("POST", "/api/governance/retention/run",
+                       payload, "application/json")
+    check("retention run deletes expired, keeps profile", st == 200
+          and (not r.get("everos_configured")
+               or (r.get("deleted_episodes", 0) >= 1
+                   and r.get("profiles_kept", 0) >= 1)),
+          f"{st} deleted={r.get('deleted_episodes')} "
+          f"profiles={r.get('profiles_kept')}")
+    payload = json.dumps({"speaker_id": "apiMaya"}).encode()
+    st, r, dt = c.call("POST", "/api/governance/delete_person",
+                       payload, "application/json")
+    check("delete person needs confirm", st == 400, f"{st}")
+    payload = json.dumps({"speaker_id": "apiMaya",
+                          "confirm_speaker_id": "apiMaya"}).encode()
+    st, r, dt = c.call("POST", "/api/governance/delete_person",
+                       payload, "application/json")
+    counts = r.get("counts") or {}
+    check("delete person full chain", st == 200 and r.get("deleted")
+          and counts.get("registered") is True
+          and counts.get("reference_files_removed", 0) >= 1
+          and "queue_rows_deleted" in counts
+          and "everos_deleted" in counts,
+          f"{st} counts={counts}")
+    st, r, dt = c.call("GET", "/api/speakers")
+    ids = [s["speaker_id"] for s in r.get("speakers") or []]
+    check("deleted person gone from registry", "apiMaya" not in ids,
+          f"ids={ids}")
+
     body, ctype = multipart({}, "audio", "big.wav", b"\0" * 11_000_000)
     st, r, dt = c.call("POST", "/api/utterance", body, ctype)
     check("oversize 413", st == 413, f"{st} code={r['error']['code']}")
@@ -523,7 +589,7 @@ def main():
     st, r, dt = c.call("POST", "/api/utterance", body, ctype)
     check("bad format 415", st == 415, f"{st} code={r['error']['code']}")
 
-    for sid in ("apiA", "apiB", "apiMaya"):
+    for sid in ("apiA", "apiB"):
         st, r, dt = c.call("DELETE", f"/api/speakers/{sid}")
         check(f"delete {sid}", st == 200 and r["deleted"]
               and r.get("reference_files_removed", 0) >= (2 if sid == "apiA" else 1),

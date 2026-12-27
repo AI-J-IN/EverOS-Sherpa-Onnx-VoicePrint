@@ -344,6 +344,27 @@
   </section>
 
   <section class="card">
+    <h2>数据治理（导出 / 删人 / 保留期限）</h2>
+    <label>选择说话人</label>
+    <div class="row">
+      <select id="gov-speaker" style="flex:1"></select>
+    </div>
+    <div class="row">
+      <button class="secondary" id="gov-export-json">导出记忆 JSON</button>
+      <button class="secondary" id="gov-export-md">导出记忆 Markdown</button>
+      <button class="danger" id="gov-delete-person">删人（记忆+声纹+队列）</button>
+    </div>
+    <label>保留期限（天，清理超期 episode，画像不自动删）</label>
+    <div class="row">
+      <input type="number" id="gov-retention-days" min="1" placeholder="如 365" style="flex:1">
+      <button class="secondary" id="gov-retention-dry">先看计数</button>
+      <button class="danger" id="gov-retention-run">手动清理</button>
+    </div>
+    <div class="hint" id="gov-retention-state">保留期限默认关；服务端设 RETENTION_DAYS 后每日自动清理。删人不可逆，需输入 speaker_id 二次确认；EverOS input_log 原文默认 30 天后自动清。</div>
+    <div class="status" id="gov-status"></div>
+  </section>
+
+  <section class="card">
     <h2>访问令牌（可选）</h2>
     <label>Bearer token（服务端设置了 SHERPA_VOICE_TOKEN 时才需要）</label>
     <input type="password" id="token" placeholder="未设置鉴权可留空">
@@ -592,6 +613,7 @@ async function loadSpeakers() {
     $("ask-speaker").innerHTML = r.speakers.map(s =>
       '<option value="' + escapeHtml(s.speaker_id) + '">' +
       escapeHtml(s.name) + "（" + escapeHtml(s.speaker_id) + "）</option>").join("");
+    $("gov-speaker").innerHTML = $("ask-speaker").innerHTML;
     $("handoff-speakers").innerHTML = r.count === 0
       ? '<span class="hint">还没有注册说话人。</span>'
       : r.speakers.map(s =>
@@ -1146,6 +1168,79 @@ $("handoff-download").onclick = () => {
   URL.revokeObjectURL(a.href);
 };
 
+/* ---------- 数据治理 ---------- */
+async function govExport(fmt) {
+  const sid = $("gov-speaker").value;
+  if (!sid) { setStatus("gov-status", "请先选说话人", "warn"); return; }
+  setStatus("gov-status", "导出中…");
+  try {
+    const resp = await fetch("/api/speakers/" + encodeURIComponent(sid) +
+      "/export?format=" + fmt, { headers: authHeaders() });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const blob = await resp.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = sid + "-memory-export." + (fmt === "md" ? "md" : "json");
+    a.click();
+    URL.revokeObjectURL(a.href);
+    setStatus("gov-status", "已导出 " + sid + " 的记忆", "ok");
+  } catch (e) { setStatus("gov-status", "导出失败：" + e.message, "bad"); }
+}
+$("gov-export-json").onclick = () => govExport("json");
+$("gov-export-md").onclick = () => govExport("md");
+$("gov-delete-person").onclick = async () => {
+  const sid = $("gov-speaker").value;
+  if (!sid) { setStatus("gov-status", "请先选说话人", "warn"); return; }
+  const typed = prompt("删人不可逆：将删除 " + sid +
+    " 的全部记忆、声纹、参考音和本地队列。\n请输入 speaker_id 确认：");
+  if (typed !== sid) {
+    setStatus("gov-status", "已取消（输入不一致）", "warn"); return;
+  }
+  setStatus("gov-status", "删人中…");
+  try {
+    const r = await api("/api/governance/delete_person", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speaker_id: sid, confirm_speaker_id: typed }) });
+    const c = r.counts || {};
+    setStatus("gov-status", "已删 " + sid + "：队列 " +
+      (c.queue_rows_deleted || 0) + " 行、EverOS " +
+      (c.everos_deleted || 0) + " 条、参考音 " +
+      (c.reference_files_removed || 0) + " 个", "ok");
+    loadSpeakers(); loadQueue(); loadHealth();
+  } catch (e) { setStatus("gov-status", "删人失败：" + e.message, "bad"); }
+};
+async function govRetention(dryRun) {
+  const days = Number($("gov-retention-days").value);
+  if (!days || days <= 0) {
+    setStatus("gov-status", "请填保留天数", "warn"); return;
+  }
+  if (!dryRun && !confirm("清理超过 " + days +
+      " 天的 episode？不可逆，画像不删。")) return;
+  setStatus("gov-status", dryRun ? "计数中…" : "清理中…");
+  try {
+    const r = await api("/api/governance/retention/run", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ days, dry_run: dryRun, confirm: !dryRun }) });
+    setStatus("gov-status", (dryRun ? "超期 " : "已删 ") +
+      (dryRun ? r.expired_episodes : r.deleted_episodes) +
+      " 条 episode，画像保留 " + r.profiles_kept + " 条" +
+      ((r.errors || []).length ? "；错误：" + r.errors.join("；") : ""),
+      (r.errors || []).length ? "warn" : "ok");
+  } catch (e) { setStatus("gov-status", "保留期限失败：" + e.message, "bad"); }
+}
+$("gov-retention-dry").onclick = () => govRetention(true);
+$("gov-retention-run").onclick = () => govRetention(false);
+async function loadRetention() {
+  try {
+    const r = await api("/api/governance/retention");
+    if (r.enabled) {
+      $("gov-retention-days").value = r.retention_days;
+      $("gov-retention-state").textContent = "服务端保留期限已开启：" +
+        r.retention_days + " 天，每日自动清理超期 episode，画像不自动删。";
+    }
+  } catch (e) { /* governance state is informational only */ }
+}
+
 /* ---------- 健康检查：状态徽章 ---------- */
 function pill(on, label) {
   return '<span class="pill ' + (on ? "on" : "off") +
@@ -1177,6 +1272,7 @@ loadHealth();
 loadSpeakers();
 loadGuests();
 loadQueue();
+loadRetention();
 </script>
 </body>
 </html>
