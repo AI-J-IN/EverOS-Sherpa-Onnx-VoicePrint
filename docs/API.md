@@ -260,6 +260,17 @@ LLM 只依据检索到的记忆作答，prompt 明确禁止编造。
 `speechSynthesis` 朗读（中文语音优先，依赖本机语音）、Stop 按钮
 与 Esc 打断、开口提问自动打断朗读。
 
+**流式 Ask**：`POST /api/ask/stream`（入参同 `/api/ask`，含
+multipart 音频）返回 SSE：`meta`（认人/证据，answer 为空）→
+`delta`（`{"text": ...}` 答案增量）→ `done`（与 `/api/ask`
+相同的完整结果，另带 `llm_ttft_s`/`llm_total_s`）。拒答/门控/
+无 LLM 时 delta 整段一次；LLM 首增量前失败回退摘要拼接。
+演示页逐字显示并逐句送 TTS（首句即读）。延迟旋钮：
+`REPLY_MAX_TOKENS`（默认 200）、`REPLY_TEMPERATURE`（0.2）、
+`REPLY_THINKING=disabled`（发送 thinking.type=disabled，部分
+中转会忽略）。实测见仓库外报告 results/llm_latency/REPORT.md
+要点：推理模型延迟大头在思考，关思考参数可能被中转忽略。
+
 ```bash
 curl -X POST http://127.0.0.1:8766/api/ask \
   -H 'Content-Type: application/json' \

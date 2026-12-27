@@ -21,8 +21,8 @@ for _cand in (Path(__file__).resolve().parents[1],
         sys.path.insert(0, str(_cand))
         break
 from replies import (  # noqa: E402
-    LLMReplyClient, build_answer, extract_evidence, gate_evidence,
-    NO_MEMORY_ANSWER)
+    LLMReplyClient, LLMStreamError, build_answer, extract_evidence,
+    gate_evidence, NO_MEMORY_ANSWER)
 
 FAILURES = []
 SEEN = {}
@@ -45,9 +45,27 @@ class MockLLM(BaseHTTPRequestHandler):
         SEEN["auth"] = self.headers.get("Authorization")
         SEEN["model"] = body.get("model")
         SEEN["prompt"] = body["messages"][0]["content"]
+        SEEN["stream"] = bool(body.get("stream"))
+        SEEN["max_tokens"] = body.get("max_tokens")
         if body.get("model") == "fail-model":
             self.send_response(500)
             payload = b'{"error":"boom"}'
+        elif body.get("stream"):
+            self.send_response(200)
+            parts = ["你的空调偏好", "是二十一度，", "平时喝无糖黑咖啡。"]
+            lines = ["data: " + json.dumps(
+                {"choices": [{"delta": {"reasoning_content": "想一想"}}]},
+                ensure_ascii=False)]
+            lines += ["data: " + json.dumps(
+                {"choices": [{"delta": {"content": part}}]},
+                ensure_ascii=False) for part in parts]
+            lines.append("data: [DONE]")
+            payload = ("\n\n".join(lines) + "\n\n").encode()
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         else:
             self.send_response(200)
             payload = json.dumps({"choices": [{"message": {
@@ -139,6 +157,22 @@ def main():
           ["事实一", "事实二", "事实三", "事实四"]
           and ev[0]["timestamp"] == 111 and ev[0]["score"] == 0.9,
           f"{ev}")
+
+    # streaming: deltas in order, reasoning not emitted, params sent
+    deltas = list(client.generate_stream("我空调喜欢多少度？", evidence))
+    check("llm stream deltas",
+          deltas == ["你的空调偏好", "是二十一度，", "平时喝无糖黑咖啡。"]
+          and SEEN.get("stream") is True
+          and SEEN.get("max_tokens") == 200,
+          f"deltas={deltas} max_tokens={SEEN.get('max_tokens')}")
+    try:
+        list(failing.generate_stream("我空调喜欢多少度？", evidence))
+        stream_err = False
+    except LLMStreamError:
+        stream_err = True
+    check("llm stream http500 raises", stream_err)
+    check("llm stream no evidence empty",
+          list(client.generate_stream("q", [])) == [])
 
     server.shutdown()
     print("FAILURES:", FAILURES or "none")

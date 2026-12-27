@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Ask 流式输出 + 流式 TTS**：新增 `POST /api/ask/stream`
+  SSE 接口（meta→delta→done，判定逻辑与 `/api/ask` 共用，
+  原接口不变）；LLM 客户端 `generate_stream` 只外发 content
+  增量（reasoning 不外发），首增量前失败回退摘要。演示页逐字
+  显示，增量按句切分逐句送 `speechSynthesis` 朗读（首句即读，
+  Esc/停止/新提问打断）。延迟配置 `REPLY_MAX_TOKENS`（默认
+  200）、`REPLY_TEMPERATURE`（0.2）、`REPLY_THINKING=disabled`。
+  实测（某 OpenAI 兼容中转的 deepseek-flash，虚构证据 15 组×3 次）：
+  延迟大头是模型思考（总耗时中位约 2.4–3.9s），六种关思考
+  参数形式均被中转忽略，提示词长短/证据条数/温度无显著影响，
+  正文 content 在流式下整批到达（TTFT≈总耗时）；max_tokens
+  过小会截断正文。回归：reply_mock 新增流式用例、api_smoke
+  新增 SSE 用例全 PASS。
+
 ### 修复
 
 - **长音频段边界尾音污染**：diarization/VAD 段界误差把邻段

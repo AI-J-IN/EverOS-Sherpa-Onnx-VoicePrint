@@ -67,12 +67,18 @@ from .quality import check_enrollment
 from .registry import Registry
 from .everos_adapter import EverOSAdapter, EverOSError
 from .replies import (DEFAULT_MIN_EVIDENCE_SCORE, LLMReplyClient,
-                      build_answer, extract_evidence, gate_evidence)
+                      LLMStreamError, build_answer, extract_evidence,
+                      gate_evidence, summarize_answer)
 from .write_queue import WriteQueue
 
 PKG_DIR = Path(__file__).resolve().parent
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 ALLOWED_SEX = {None, "", "male", "female", "other", "unknown"}
+
+
+def _iter_chain(first_items, rest):
+    yield from first_items
+    yield from rest
 
 
 class ApiError(Exception):
@@ -1018,9 +1024,19 @@ class VoiceService:
                 return 200, {"choices": [{"message": {"content":
                     "根据你的记忆，你的空调偏好是二十一度，"
                     "平时喝无糖黑咖啡。（mock LLM 综合）"}}]}
+            def transport_stream(url, headers, payload, timeout):
+                if self.cfg.reply_mock_fail:
+                    return 500, []
+                parts = ["根据你的记忆，", "你的空调偏好是二十一度，",
+                         "平时喝无糖黑咖啡。", "（mock LLM 综合）"]
+                lines = ["data: " + json.dumps(
+                    {"choices": [{"delta": {"content": part}}]},
+                    ensure_ascii=False) for part in parts]
+                lines.append("data: [DONE]")
+                return 200, lines
             self._llm_client = LLMReplyClient(
                 base_url="http://mock.invalid/v1", model="mock-model",
-                transport=transport)
+                transport=transport, transport_stream=transport_stream)
             return self._llm_client
         client = LLMReplyClient(base_url=self.cfg.reply_base_url,
                                 model=self.cfg.reply_model,
@@ -1028,7 +1044,16 @@ class VoiceService:
         self._llm_client = client if client.configured else None
         return self._llm_client
 
-    def ask(self, fields, audio_bytes=None):
+    def _ask_prepare(self, fields, audio_bytes=None):
+        """Ask 前半段：认人 + 检索 + 门控。
+
+        返回 (final, ctx)：final 非 None 时是可直接返回的完整结果
+        （拒答/未启用）；否则 ctx 含证据等，等待生成答案。
+        POST /api/ask 与 /api/ask/stream 共用，保证判定一致。
+        """
+        return self._ask_prepare_impl(fields, audio_bytes)
+
+    def _ask_prepare_impl(self, fields, audio_bytes=None):
         """POST /api/ask: audio (voiceprint routes the memory) or text.
 
         Audio mode: orchestrate first; no verified speaker (visitor /
@@ -1066,7 +1091,7 @@ class VoiceService:
                                   "不检索个人记忆",
                         "speaker_id": None, "question": question or None,
                         "answer": None, "evidence": [],
-                        "recognition": recognition}
+                        "recognition": recognition}, None
             # dual verified: answer for the dominant track, list both
             track = max(verified, key=lambda t: t["self_score"] or 0)
             speaker_id = track["speaker_id"]
@@ -1103,7 +1128,7 @@ class VoiceService:
                                "即可立刻问；长期记忆需配置 EverOS"),
                     "speaker_id": speaker_id, "name": name,
                     "question": question, "answer": None, "evidence": [],
-                    "recognition": recognition}
+                    "recognition": recognition}, None
         raw_evidence, search_elapsed, search_error = [], None, None
         if adapter is not None:
             try:
@@ -1127,34 +1152,111 @@ class VoiceService:
             e for e in evidence
             if not any(e["text"] in t or t in e["text"]
                        for t in local_texts)]
-        if merged:
+        ctx = {"speaker_id": speaker_id, "name": name,
+               "question": question, "previous": previous,
+               "merged": merged, "raw_evidence": raw_evidence,
+               "local_evidence": local_evidence, "evidence": evidence,
+               "gated_out": gated_out, "top_score": top_score,
+               "search_elapsed": search_elapsed,
+               "search_error": search_error, "recognition": recognition}
+        return None, ctx
+
+    def _ask_result(self, ctx, answer, source, extra=None):
+        out = {"enabled": True, "refused": False,
+               "speaker_id": ctx["speaker_id"], "name": ctx["name"],
+               "question": ctx["question"],
+               "previous_question": ctx["previous"],
+               "answer": answer, "answer_source": source,
+               "evidence": ctx["merged"],
+               "local_cache_used": len(ctx["local_evidence"]),
+               "evidence_gate": {
+                   "min_score": self.cfg.ask_min_evidence_score,
+                   "top_score": ctx["top_score"],
+                   "kept": len(ctx["evidence"]),
+                   "gated_out": ctx["gated_out"],
+                   "local_cache_kept": len(ctx["local_evidence"])},
+               "search_elapsed_s": ctx["search_elapsed"],
+               "search_error": ctx["search_error"],
+               "recognition": ctx["recognition"]}
+        if extra:
+            out.update(extra)
+        return out
+
+    def ask(self, fields, audio_bytes=None):
+        """POST /api/ask（非流式，兼容原接口）。"""
+        final, ctx = self._ask_prepare(fields, audio_bytes)
+        if final is not None:
+            return final
+        if ctx["merged"]:
             # gate already applied to EverOS evidence; local evidence
             # passed its own relevance filter, so do not re-gate
             answer, source = build_answer(
-                question, merged, llm_client=self._get_llm_client(),
-                previous_question=previous, speaker_name=name,
-                min_evidence_score=0)
-        elif raw_evidence:
+                ctx["question"], ctx["merged"],
+                llm_client=self._get_llm_client(),
+                previous_question=ctx["previous"],
+                speaker_name=ctx["name"], min_evidence_score=0)
+        elif ctx["raw_evidence"]:
             answer, source = build_answer(
-                question, raw_evidence,
+                ctx["question"], ctx["raw_evidence"],
                 min_evidence_score=self.cfg.ask_min_evidence_score)
         else:
-            answer, source = build_answer(question, [])
-        return {"enabled": True, "refused": False,
-                "speaker_id": speaker_id, "name": name,
-                "question": question,
-                "previous_question": previous,
-                "answer": answer, "answer_source": source,
-                "evidence": merged,
-                "local_cache_used": len(local_evidence),
-                "evidence_gate": {
-                    "min_score": self.cfg.ask_min_evidence_score,
-                    "top_score": top_score, "kept": len(evidence),
-                    "gated_out": gated_out,
-                    "local_cache_kept": len(local_evidence)},
-                "search_elapsed_s": search_elapsed,
-                "search_error": search_error,
-                "recognition": recognition}
+            answer, source = build_answer(ctx["question"], [])
+        return self._ask_result(ctx, answer, source)
+
+    def ask_stream(self, fields, audio_bytes=None):
+        """POST /api/ask/stream：SSE 事件生成器 (event, data)。
+
+        meta: 认人/检索结果（answer 为空，含证据）；delta: 答案文本
+        增量（LLM 流式逐段，无 LLM/拒答/门控时整段一次）；done:
+        与 /api/ask 相同的完整结果（另带 llm_ttft_s/llm_total_s）。
+        LLM 首增量前失败回退摘要拼接；中途失败以已生成部分收尾
+        （answer_source="llm_partial"），不编造后半段。
+        """
+        final, ctx = self._ask_prepare(fields, audio_bytes)
+        if final is not None:
+            yield "meta", final
+            if final.get("answer"):
+                yield "delta", {"text": final["answer"]}
+            yield "done", final
+            return
+        meta_source = ("pending" if ctx["merged"]
+                       else "gated" if ctx["raw_evidence"] else "none")
+        yield "meta", self._ask_result(ctx, None, meta_source)
+        answer, source, extra = None, None, {}
+        if ctx["merged"]:
+            client = self._get_llm_client()
+            if client is not None:
+                parts, t0, ttft = [], time.perf_counter(), None
+                try:
+                    for delta in client.generate_stream(
+                            ctx["question"], ctx["merged"],
+                            previous_question=ctx["previous"],
+                            speaker_name=ctx["name"]):
+                        if ttft is None:
+                            ttft = time.perf_counter() - t0
+                        parts.append(delta)
+                        yield "delta", {"text": delta}
+                except LLMStreamError:
+                    pass  # handled below by parts emptiness
+                extra = {"llm_ttft_s": (round(ttft, 3)
+                                        if ttft is not None else None),
+                         "llm_total_s": round(time.perf_counter() - t0, 3)}
+                if parts:
+                    answer = "".join(parts).strip()
+                    source = "llm"
+            if answer is None:
+                answer = summarize_answer(ctx["question"], ctx["merged"])
+                source = "summary"
+                yield "delta", {"text": answer}
+        elif ctx["raw_evidence"]:
+            answer, source = build_answer(
+                ctx["question"], ctx["raw_evidence"],
+                min_evidence_score=self.cfg.ask_min_evidence_score)
+            yield "delta", {"text": answer}
+        else:
+            answer, source = build_answer(ctx["question"], [])
+            yield "delta", {"text": answer}
+        yield "done", self._ask_result(ctx, answer, source, extra)
 
     # -- Handoff: per-speaker memory summary as Markdown --------------------
     def handoff(self, fields):
@@ -1304,13 +1406,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad_json", "请求体需为 JSON 对象")
         return obj
 
-    def _ask_dispatch(self, svc, small):
+    def _ask_dispatch(self, svc, small, stream=False):
         """Ask accepts multipart audio, JSON audio_base64, or JSON text."""
+        ask = svc.ask_stream if stream else svc.ask
         ctype = self.headers.get("Content-Type", "")
         if ctype.startswith("multipart/form-data"):
             fields, audio = parse_request_audio(
                 self, self._read_body(small), small)
-            return svc.ask(fields, audio)
+            return ask(fields, audio)
         obj = self._read_json_fields(small)
         if obj.get("audio_base64"):
             try:
@@ -1321,8 +1424,45 @@ class Handler(BaseHTTPRequestHandler):
                                "audio_base64 不是合法 base64")
             fields = {k: (str(v).lower() if isinstance(v, bool) else str(v))
                       for k, v in obj.items() if v is not None}
-            return svc.ask(fields, audio)
-        return svc.ask(obj, None)
+            return ask(fields, audio)
+        return ask(obj, None)
+
+    def _send_sse(self, events, request_id):
+        """SSE 流式响应：逐事件 flush；返回总字节数（日志用）。"""
+        events = iter(events)
+        first = next(events, None)  # prepare errors raise pre-headers
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Request-Id", request_id)
+        self.end_headers()
+        size = 0
+        try:
+            stream = ([first] if first is not None else [])
+            for event, data in _iter_chain(stream, events):
+                chunk = (f"event: {event}\n"
+                         f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                         ).encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                size += len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # client went away mid-stream
+        except Exception as e:  # headers sent: report as SSE error event
+            print(f"[service] sse error: {e!r}", file=sys.stderr,
+                  flush=True)
+            try:
+                chunk = ("event: error\n"
+                         "data: {\"error\": {\"code\": \"internal_error\", "
+                         "\"message\": \"服务器内部错误\"}}\n\n"
+                         ).encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                size += len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        return size
 
     # -- routing ---------------------------------------------------------------
     def _dispatch(self):
@@ -1395,6 +1535,9 @@ class Handler(BaseHTTPRequestHandler):
             return 200, svc.utterance(audio, fields)
         if method == "POST" and path == "/api/ask":
             return 200, self._ask_dispatch(svc, small)
+        if method == "POST" and path == "/api/ask/stream":
+            return 200, ("__sse__", self._ask_dispatch(svc, small,
+                                                       stream=True))
         if method == "POST" and path == "/api/handoff":
             return 200, svc.handoff(self._read_json_fields(small))
         if method == "POST" and path == "/api/process_long":
@@ -1412,6 +1555,8 @@ class Handler(BaseHTTPRequestHandler):
             status, obj = self._dispatch()
             if isinstance(obj, tuple) and obj and obj[0] == "__html__":
                 size = self._send_html(status, obj[1], request_id)
+            elif isinstance(obj, tuple) and obj and obj[0] == "__sse__":
+                size = self._send_sse(obj[1], request_id)
             else:
                 size = self._send_json(status, obj, request_id)
         except ApiError as e:

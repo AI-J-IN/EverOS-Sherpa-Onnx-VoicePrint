@@ -114,6 +114,24 @@ def summarize_answer(question, evidence):
     return "\n".join(lines)
 
 
+class LLMStreamError(Exception):
+    """流式生成失败（首个 content delta 之前或之中）。"""
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
 class LLMReplyClient:
     """OpenAI 兼容 Chat Completions 客户端（urllib，零依赖）。
 
@@ -121,10 +139,21 @@ class LLMReplyClient:
     https://api.openai.com/v1；请求 POST {base}/chat/completions。
     transport 可注入供测试 mock：
     callable(url, headers, payload, timeout) -> (status, dict)。
+    transport_stream 同理，返回 (status, iterable_of_sse_lines)。
+
+    延迟相关配置（2026-12-27 某 OpenAI 兼容中转的 deepseek-flash 实测，
+    见 results/llm_latency/REPORT.md）：
+    - REPLY_MAX_TOKENS：默认 200。短答上限防跑飞；注意推理模型
+      的 max_tokens 含 reasoning，太小会截断正文。
+    - REPLY_TEMPERATURE：默认 0.2（对延迟无显著影响）。
+    - REPLY_THINKING=disabled 时发送 thinking.type=disabled；
+      部分中转/模型会忽略该参数（实测 deepseek-flash 经
+      该中转忽略，reasoning 照常），支持的端点可关思考提速。
     """
 
     def __init__(self, base_url=None, model=None, api_key=None,
-                 timeout=60, transport=None):
+                 timeout=60, transport=None, transport_stream=None,
+                 max_tokens=None, temperature=None, thinking=None):
         self.base_url = (base_url or os.environ.get(
             "REPLY_BASE_URL", "")).rstrip("/")
         self.model = model or os.environ.get("REPLY_MODEL", "")
@@ -132,33 +161,132 @@ class LLMReplyClient:
             "REPLY_API_KEY", "")
         self.timeout = timeout
         self._transport = transport
+        self._transport_stream = transport_stream
+        self.max_tokens = (max_tokens if max_tokens is not None
+                           else _env_int("REPLY_MAX_TOKENS", 200))
+        self.temperature = (temperature if temperature is not None
+                            else _env_float("REPLY_TEMPERATURE", 0.2))
+        self.thinking = (thinking if thinking is not None
+                         else os.environ.get("REPLY_THINKING", ""))
 
     @property
     def configured(self):
         return bool(self.base_url and self.model)
+
+    def _prompt(self, question, evidence, previous_question, speaker_name):
+        who = f"（提问者：{speaker_name}）" if speaker_name else ""
+        memories = "\n".join(
+            f"{i}. {e['text']}" for i, e in enumerate(evidence, 1))
+        context = (f"\n上一句问题：{previous_question}"
+                   if previous_question else "")
+        return (
+            "你是长期记忆助手。下面是提问者本人的记忆记录，"
+            "只能依据这些记录回答，不要编造记录里没有的内容；"
+            "记录不足以回答时直说不知道。回答简洁自然，一两句话。\n"
+            f"记忆记录：\n{memories}{context}\n"
+            f"问题{who}：{question}")
+
+    def _payload(self, question, evidence, previous_question,
+                 speaker_name, stream=False):
+        payload = {"model": self.model,
+                   "messages": [{"role": "user", "content": self._prompt(
+                       question, evidence, previous_question,
+                       speaker_name)}],
+                   "temperature": self.temperature}
+        if self.max_tokens and self.max_tokens > 0:
+            payload["max_tokens"] = self.max_tokens
+        if (self.thinking or "").lower() == "disabled":
+            payload["thinking"] = {"type": "disabled"}
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def _headers(self):
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = "Bearer " + self.api_key
+        return headers
+
+    def generate_stream(self, question, evidence, previous_question=None,
+                        speaker_name=None):
+        """流式生成，逐个 yield content 文本增量。
+
+        未配置/无证据时直接结束（零增量）；HTTP/网络失败抛
+        LLMStreamError，调用方据已收到增量决定回退或收尾。
+        reasoning_content 不外发（只等正文）。
+        """
+        if not self.configured or not evidence:
+            return
+        payload = self._payload(question, evidence, previous_question,
+                                speaker_name, stream=True)
+        headers = self._headers()
+        url = self.base_url + "/chat/completions"
+        if self._transport_stream is not None:
+            status, lines = self._transport_stream(
+                url, headers, payload, self.timeout)
+            if status >= 400:
+                raise LLMStreamError(f"LLM HTTP {status}")
+            yield from self._parse_sse(lines)
+            return
+        if self._transport is not None:
+            # 只有非流式 mock 时退化为整段一次 yield
+            status, resp = self._transport(url, headers, payload,
+                                           self.timeout)
+            if status >= 400 or not isinstance(resp, dict):
+                raise LLMStreamError(f"LLM HTTP {status}")
+            choices = resp.get("choices") or []
+            content = ((choices[0].get("message") or {}).get("content")
+                       if choices else None)
+            if isinstance(content, str) and content.strip():
+                yield content.strip()
+            return
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"),
+            headers=headers, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            raise LLMStreamError(f"LLM HTTP {e.code}") from None
+        except Exception as e:
+            raise LLMStreamError(f"LLM 连接失败：{e}") from None
+        with resp:
+            def lines():
+                while True:
+                    raw = resp.readline()
+                    if not raw:
+                        return
+                    yield raw.decode("utf-8", "replace")
+            yield from self._parse_sse(lines())
+
+    @staticmethod
+    def _parse_sse(lines):
+        for line in lines:
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return
+            try:
+                obj = json.loads(data)
+            except Exception:
+                continue
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                yield content
 
     def generate(self, question, evidence, previous_question=None,
                  speaker_name=None):
         """综合多条记忆生成回复；未配置/失败/空返回 None（调用方回退）。"""
         if not self.configured or not evidence:
             return None
-        who = f"（提问者：{speaker_name}）" if speaker_name else ""
-        memories = "\n".join(
-            f"{i}. {e['text']}" for i, e in enumerate(evidence, 1))
-        context = (f"\n上一句问题：{previous_question}"
-                   if previous_question else "")
-        prompt = (
-            "你是长期记忆助手。下面是提问者本人的记忆记录，"
-            "只能依据这些记录回答，不要编造记录里没有的内容；"
-            "记录不足以回答时直说不知道。回答简洁自然，一两句话。\n"
-            f"记忆记录：\n{memories}{context}\n"
-            f"问题{who}：{question}")
-        payload = {"model": self.model,
-                   "messages": [{"role": "user", "content": prompt}],
-                   "temperature": 0.2}
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = "Bearer " + self.api_key
+        payload = self._payload(question, evidence, previous_question,
+                                speaker_name)
+        headers = self._headers()
         url = self.base_url + "/chat/completions"
         try:
             if self._transport is not None:

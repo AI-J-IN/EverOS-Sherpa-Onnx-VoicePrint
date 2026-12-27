@@ -62,6 +62,31 @@ class Client:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read()), time.perf_counter() - t0
 
+    def call_sse(self, path, body, ctype="application/json"):
+        """POST and collect SSE events [(event, data_dict), ...]."""
+        req = urllib.request.Request(self.base + path, data=body,
+                                     method="POST")
+        req.add_header("Content-Type", ctype)
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        t0 = time.perf_counter()
+        events = []
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                status, event = resp.status, None
+                while True:
+                    raw = resp.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", "replace").strip()
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        events.append((event, json.loads(line[5:].strip())))
+            return status, events, time.perf_counter() - t0
+        except urllib.error.HTTPError as e:
+            return e.code, [], time.perf_counter() - t0
+
     def upload(self, path, fields, wav_path):
         body, ctype = multipart(fields, "audio", Path(wav_path).name,
                                 Path(wav_path).read_bytes())
@@ -383,6 +408,27 @@ def main():
         check("ask disabled without key", st == 200
               and r.get("enabled") is False and r.get("answer") is None,
               f"{st} {r.get('reason')}")
+
+    # Ask streaming (SSE): meta -> delta* -> done, deltas join to answer
+    payload = json.dumps({"speaker_id": "apiA",
+                          "question": "我空调喜欢多少度？"}).encode()
+    st, events, dt = c.call_sse("/api/ask/stream", payload)
+    kinds = [e for e, _ in events]
+    deltas = "".join(d.get("text", "") for e, d in events if e == "delta")
+    done = next((d for e, d in events if e == "done"), {})
+    if done.get("enabled"):
+        check("ask stream sse (mock)",
+              st == 200 and kinds[0] == "meta" and kinds[-1] == "done"
+              and "delta" in kinds and deltas == done.get("answer")
+              and done.get("answer_source") in ("llm", "summary"),
+              f"{st} {dt:.2f}s events={kinds} "
+              f"source={done.get('answer_source')} "
+              f"ttft={done.get('llm_ttft_s')}")
+    else:
+        check("ask stream disabled without key",
+              st == 200 and kinds == ["meta", "done"]
+              and done.get("enabled") is False,
+              f"{st} events={kinds}")
 
     st, r, dt = c.upload("/api/ask", {}, BASE / "aishell/A_test.wav")
     check("ask audio routes speaker", st == 200
