@@ -68,7 +68,7 @@ Ask 答案卡（依据标注本地缓存/EverOS 来源、相关度条、门控�
 curl http://127.0.0.1:8766/health
 ```
 ```json
-{"status":"ok","version":"0.3.0","models_ready":true,
+{"status":"ok","version":"0.4.0","models_ready":true,
  "model_load_times_s":{"campplus_s":0.5,"sensevoice_s":1.9},
  "models":{"voiceprint":"CAM++ zh-en advanced","asr":"SenseVoiceSmall int8",
            "isolation":"VoxLock v2 (sherpa export)","vad":"Silero"},

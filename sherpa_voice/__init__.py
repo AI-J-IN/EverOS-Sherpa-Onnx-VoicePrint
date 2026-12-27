@@ -5,7 +5,7 @@ degradation / short-utterance policy, registration quality gate, Silero VAD
 segmentation for long audio, calibrated thresholds (see CALIBRATION.md),
 P1 track-level parallelism (see PERF.md).
 """
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .config import Config, QualityGateConfig
 from .engine import Engine

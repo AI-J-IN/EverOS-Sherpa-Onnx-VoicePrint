@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
 ### 新增
 
 - **数据治理：删人全链路 + 导出 + 保留期限**：EverOS adapter
@@ -33,6 +35,60 @@
   正文 content 在流式下整批到达（TTFT≈总耗时）；max_tokens
   过小会截断正文。回归：reply_mock 新增流式用例、api_smoke
   新增 SSE 用例全 PASS。
+- **说话人日志（diarization）接入长音频**：pyannote
+  segmentation-3.0 的 k2-fsa ONNX 转换版（MIT，5.8MB，无需
+  Hugging Face 授权/PyTorch）+ 现有 CAM++ embedding +
+  FastClustering（阈值 0.5）。`process_long` 先按谁何时说分段，
+  逐段仍走原编排（声纹匹配/叠音探针/污染门不变）；未注册簇标
+  `访客1/访客2/…` 并分开暂存待认领；新增 `timeline[]` 带时间轴
+  逐人文本，API 只加字段。模型缺失/关闭时自动回退 VAD。
+  实测：AliMeeting 远场 60s（4 人重叠）簇数 4/4、DER 29.0%
+  （0.25s collar 21.9%）、计算 7.8s；轮流说 4 人拼接簇数正确、
+  回头说话人并回原簇；短时双访客叠音仍只标 1 簇（只标段不拆声）。
+  回归：api_smoke 全 PASS、双人 6/6 CER 0.66% 不变、audio_v2
+  断言 ALL_PASS。
+- **Opus 32kbps 压缩上传**：演示页录音改 `MediaRecorder`
+  `audio/webm;codecs=opus`（或 ogg）32kbps 直传，不支持 Opus 的
+  浏览器回退转 WAV；服务端 `decode_audio` 对 libsndfile 解不了的
+  WebM/Opus 走 ffmpeg 管道解码（固定参数、无 shell、输出按时长
+  上限截断；无 ffmpeg 返回 415 并说明），WAV 等原格式兼容不变。
+  动机：公网隧道上行约 15–20KB/s 时 WAV 上传占总耗时 83%。
+  实测：Opus 32k 体积比 0.125–0.135，单人 5/5、声纹分
+  0.854→0.847、转写不变，双人拆轨 7/8 与 WAV 一致
+  （24k/16k 双人掉人，故定 32k）；api_smoke 新增 WebM/Opus
+  单人+双人上传用例全过。
+- **演示页升级（可信感可视化）**：`web/index.html` 原生零依赖重做——
+  录音实时波形条（Web Audio analyser + 时长/音量指示）、说话人卡片
+  （头像色块、声纹分数条、已入队列/可入记忆/降级/访客/污染拦截徽章
+  与中文原因说明）、拆轨路径步骤条（单人/探针/多人/访客/降级）+
+  候选声纹分排行条形图（探针门控线、残差比）、写入队列状态面板
+  （轮询 `/api/write_queue`）、Ask 答案卡（依据标注本地缓存/EverOS
+  来源、相关度条、门控拒答状态）、顶部健康徽章；深色响应式，
+  注册/追加/删除/识别/长音频/Ask/TTS 打断/追问/交接单/访客认领/
+  token 全部保留。验证：api_smoke 全 PASS、注入 mock 数据的 jsdom
+  渲染检查（双段拆轨卡+污染拦截+Ask 卡+队列面板）零 JS 错误；
+  真录音波形与真 TTS 朗读仍需本机浏览器实测。
+- **异步写入队列 + 本地缓存**：`write_memory=true` 默认走本地
+  SQLite 队列（毫秒落盘返回，后台 worker 按 session 批量
+  add+flush、指数退避重试、超限标 dead、重启恢复、10 分钟去重），
+  解决自托管 EverOS 抽取分钟级延迟（100 条实测 930–1455s）
+  卡语音请求；`GET /api/write_queue` 查 pending/done/dead，
+  `write_mode=sync` / `SHERPA_VOICE_WRITE_ASYNC=0` 保留同步模式。
+  Ask 合并本地最近原文缓存（`source="local_cache"`），刚说的话
+  未抽取完也能答。真实小测（自托管 + deepseek-flash 抽取）：
+  3 条事实 enqueue 0.41ms 返回、未消化时 Ask 1.51s 靠本地缓存
+  答对、后台 94s 消化后 EverOS 可查。门控线文档补充自托管
+  deepseek 抽取建议 `ASK_MIN_EVIDENCE_SCORE=0.17~0.18`
+  （Cloud 默认 0.15 不变）。
+- **访客认领 Claim**：未知说话人暂存为访客记录（声纹+参考音+
+  转写文本，不写不查长期记忆，同一未知人按声纹合并）；
+  `GET /api/guests`、`POST /api/guests/{id}/claim`（绑定新建或
+  已有 speaker_id，可把暂存文本写入 EverOS）、
+  `DELETE /api/guests/{id}`；前端演示页访客列表与认领/删除按钮。
+- **Ask 证据硬门控**：依据相关度 top 低于 0.15
+  （`ASK_MIN_EVIDENCE_SCORE` 可调；校准：命中 top 0.318–0.933、
+  无命中 top 0.063）直接拒答、不调 LLM，
+  `answer_source="gated"` 并返回 `evidence_gate` 明细。
 
 ### 修复
 
@@ -46,64 +102,6 @@
   时裁边 0.5s 重跑，确认不了干净单人则降级。短音频路径未动。
   回归：双人 6/6 CER 0.66% 不变、长音频认出 4 人、api_smoke
   全 PASS、audio_v2 ALL_PASS。
-
-### 新增
-
-- **说话人日志（diarization）接入长音频**：pyannote
-  segmentation-3.0 的 k2-fsa ONNX 转换版（MIT，5.8MB，无需
-  Hugging Face 授权/PyTorch）+ 现有 CAM++ embedding +
-  FastClustering（阈值 0.5）。`process_long` 先按谁何时说分段，
-  逐段仍走原编排（声纹匹配/叠音探针/污染门不变）；未注册簇标
-  `访客1/访客2/…` 并分开暂存待认领；新增 `timeline[]` 带时间轴
-  逐人文本，API 只加字段。模型缺失/关闭时自动回退 VAD。
-  实测：AliMeeting 远场 60s（4 人重叠）簇数 4/4、DER 29.0%
-  （0.25s collar 21.9%）、计算 7.8s；轮流说 4 人拼接簇数正确、
-  回头说话人并回原簇；短时双访客叠音仍只标 1 簇（只标段不拆声）。
-  回归：api_smoke 全 PASS、双人 6/6 CER 0.66% 不变、audio_v2
-  断言 ALL_PASS。
-
-### 新增
-
-- **Opus 32kbps 压缩上传**：演示页录音改 `MediaRecorder`
-  `audio/webm;codecs=opus`（或 ogg）32kbps 直传，不支持 Opus 的
-  浏览器回退转 WAV；服务端 `decode_audio` 对 libsndfile 解不了的
-  WebM/Opus 走 ffmpeg 管道解码（固定参数、无 shell、输出按时长
-  上限截断；无 ffmpeg 返回 415 并说明），WAV 等原格式兼容不变。
-  动机：公网隧道上行约 15–20KB/s 时 WAV 上传占总耗时 83%。
-  实测：Opus 32k 体积比 0.125–0.135，单人 5/5、声纹分
-  0.854→0.847、转写不变，双人拆轨 7/8 与 WAV 一致
-  （24k/16k 双人掉人，故定 32k）；api_smoke 新增 WebM/Opus
-  单人+双人上传用例全过。
-
-### 新增
-
-- **演示页升级（可信感可视化）**：`web/index.html` 原生零依赖重做——
-  录音实时波形条（Web Audio analyser + 时长/音量指示）、说话人卡片
-  （头像色块、声纹分数条、已入队列/可入记忆/降级/访客/污染拦截徽章
-  与中文原因说明）、拆轨路径步骤条（单人/探针/多人/访客/降级）+
-  候选声纹分排行条形图（探针门控线、残差比）、写入队列状态面板
-  （轮询 `/api/write_queue`）、Ask 答案卡（依据标注本地缓存/EverOS
-  来源、相关度条、门控拒答状态）、顶部健康徽章；深色响应式，
-  注册/追加/删除/识别/长音频/Ask/TTS 打断/追问/交接单/访客认领/
-  token 全部保留。验证：api_smoke 全 PASS、注入 mock 数据的 jsdom
-  渲染检查（双段拆轨卡+污染拦截+Ask 卡+队列面板）零 JS 错误；
-  真录音波形与真 TTS 朗读仍需本机浏览器实测。
-
-- **异步写入队列 + 本地缓存**：`write_memory=true` 默认走本地
-  SQLite 队列（毫秒落盘返回，后台 worker 按 session 批量
-  add+flush、指数退避重试、超限标 dead、重启恢复、10 分钟去重），
-  解决自托管 EverOS 抽取分钟级延迟（100 条实测 930–1455s）
-  卡语音请求；`GET /api/write_queue` 查 pending/done/dead，
-  `write_mode=sync` / `SHERPA_VOICE_WRITE_ASYNC=0` 保留同步模式。
-  Ask 合并本地最近原文缓存（`source="local_cache"`），刚说的话
-  未抽取完也能答。真实小测（自托管 + deepseek-flash 抽取）：
-  3 条事实 enqueue 0.41ms 返回、未消化时 Ask 1.51s 靠本地缓存
-  答对、后台 94s 消化后 EverOS 可查。门控线文档补充自托管
-  deepseek 抽取建议 `ASK_MIN_EVIDENCE_SCORE=0.17~0.18`
-  （Cloud 默认 0.15 不变）。
-
-### 修复
-
 - **分窗门误拦长单人 + 无 EverOS 时 Ask 答不出**：真机实测
   20.2s 单人录音认人 0.902 正确，却被单个瞬时低分窗
   （4.0s 窗 0.2818，停顿/弱声/杂声）触发污染拦截、不入记忆，
@@ -127,18 +125,6 @@
   配置 `eligible_gate_*` 可调可关。AliMeeting 真实会议复测：
   eligible 含未注册人声 4/7 → 0/2；原回归双人 6/6、
   complex 44 用例认出与 eligible 逐项不变。
-
-### 新增
-
-- **访客认领 Claim**：未知说话人暂存为访客记录（声纹+参考音+
-  转写文本，不写不查长期记忆，同一未知人按声纹合并）；
-  `GET /api/guests`、`POST /api/guests/{id}/claim`（绑定新建或
-  已有 speaker_id，可把暂存文本写入 EverOS）、
-  `DELETE /api/guests/{id}`；前端演示页访客列表与认领/删除按钮。
-- **Ask 证据硬门控**：依据相关度 top 低于 0.15
-  （`ASK_MIN_EVIDENCE_SCORE` 可调；校准：命中 top 0.318–0.933、
-  无命中 top 0.063）直接拒答、不调 LLM，
-  `answer_source="gated"` 并返回 `evidence_gate` 明细。
 
 ### 测评
 

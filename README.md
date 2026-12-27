@@ -1,7 +1,7 @@
 # sherpa_voice — 双人叠音拆轨 + 声纹识别 + 转写 + 按人长期记忆
 
 [![CI](https://github.com/AI-J-IN/EverOS-Sherpa-Onnx-VoicePrint/actions/workflows/test.yml/badge.svg)](https://github.com/AI-J-IN/EverOS-Sherpa-Onnx-VoicePrint/actions/workflows/test.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue)](pyproject.toml)
 
@@ -165,7 +165,7 @@ SECURITY.md     安全政策与使用须知
 
 ## 更新日志
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 v0.3.0。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 v0.4.0。
 
 ## 贡献
 
